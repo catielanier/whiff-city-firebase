@@ -7,7 +7,11 @@
   import { derived, writable } from "svelte/store";
   import { games, header } from "../utils/data";
   import { firebase } from "../utils/firebase";
-  import { streamQueueQuery, tournamentQuery } from "../utils/gqlQueries";
+  import {
+    phaseGroupSetsQuery,
+    streamQueueQuery,
+    tournamentQuery,
+  } from "../utils/gqlQueries";
   import type {
     Commentator,
     GameInfo,
@@ -32,12 +36,19 @@
   const streamChannel = writable<string>("");
   const leftTeammates = writable<string[]>([]);
   const rightTeammates = writable<string[]>([]);
-
   const isLoading = writable<boolean>(false);
   const errMsg = writable<string | null>(null);
+  const nextMatchHasTBD = writable<boolean>(false);
 
   let awaitingNextSetAfterId: string | null = null;
   let isRetrievingStreamQueue = false;
+  let currentStartGGSet: any | null = null;
+  let forcedGrandFinalResetSet: any | null = null;
+  let preservedGrandFinalResetPlayers: [Player, Player] | null = null;
+  let pendingGrandFinalResetPhaseGroupId: string | null = null;
+  let lastVisibleStreamSets: any[] = [];
+
+  const phaseGroupSetsCache = new Map<string, any[]>();
 
   const copyScene = (scene: string): void => {
     navigator.clipboard.writeText(
@@ -105,6 +116,122 @@
     return $tournamentUrl.replace("https://www.start.gg/", "");
   };
 
+  const throwGraphQLErrors = (response: any): void => {
+    if (!response.data?.errors?.length) {
+      return;
+    }
+
+    throw new Error(
+      response.data.errors
+        .map((error: any) => error.message)
+        .join("; ")
+    );
+  };
+
+  const normalizeRoundText = (
+    roundText: string | null | undefined
+  ): string => {
+    return (roundText ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/-/g, " ")
+      .replace(/\s+/g, " ");
+  };
+
+  const isGrandFinal = (setData: any): boolean => {
+    const roundText = normalizeRoundText(setData?.fullRoundText);
+
+    return (
+      roundText === "grand final" ||
+      roundText === "grand finals"
+    );
+  };
+
+  const isGrandFinalReset = (setData: any): boolean => {
+    const roundText = normalizeRoundText(setData?.fullRoundText);
+
+    return (
+      roundText === "grand final reset" ||
+      roundText === "grand finals reset"
+    );
+  };
+
+  const getDisplayRound = (setData: any): string => {
+    const roundText = normalizeRoundText(setData?.fullRoundText);
+
+    switch (roundText) {
+      case "winners semi final":
+      case "winners semifinal":
+      case "winners semi finals":
+      case "winners semifinals":
+        return "Winners Semis";
+
+      case "winners final":
+      case "winners finals":
+        return "Winners Finals";
+
+      case "losers quarter final":
+      case "losers quarterfinal":
+      case "losers quarter finals":
+      case "losers quarterfinals":
+        return "Losers Qtrs";
+
+      case "losers semi final":
+      case "losers semifinal":
+      case "losers semi finals":
+      case "losers semifinals":
+        return "Losers Semis";
+
+      case "losers final":
+      case "losers finals":
+        return "Losers Finals";
+
+      case "grand final":
+      case "grand finals":
+      case "grand final reset":
+      case "grand finals reset":
+        return "Grand Finals";
+
+      default:
+        return "Pools";
+    }
+  };
+
+  const fetchPhaseGroupSets = async (
+    phaseGroupId: string,
+    forceRefresh = false
+  ): Promise<any[]> => {
+    if (!forceRefresh && phaseGroupSetsCache.has(phaseGroupId)) {
+      return phaseGroupSetsCache.get(phaseGroupId) ?? [];
+    }
+
+    const res = await axios.post(
+      "https://api.start.gg/gql/alpha",
+      {
+        query: phaseGroupSetsQuery,
+        variables: {
+          phaseGroupId,
+        },
+      },
+      {
+        headers: header,
+        timeout: 15000,
+      }
+    );
+
+    throwGraphQLErrors(res);
+
+    const sets = Array.isArray(
+      res.data?.data?.phaseGroup?.sets?.nodes
+    )
+      ? res.data.data.phaseGroup.sets.nodes
+      : [];
+
+    phaseGroupSetsCache.set(phaseGroupId, sets);
+
+    return sets;
+  };
+
   const retrieveTournament = async (): Promise<void> => {
     isLoading.set(true);
     errMsg.set(null);
@@ -124,13 +251,7 @@
         }
       );
 
-      if (res.data?.errors?.length) {
-        throw new Error(
-          res.data.errors
-            .map((error: any) => error.message)
-            .join("; ")
-        );
-      }
+      throwGraphQLErrors(res);
 
       const id = res.data?.data?.tournament?.id;
 
@@ -265,12 +386,151 @@
     };
   };
 
+  const getQueuedPlayerFromPlayer = (player: Player): QueuedPlayer => {
+    return {
+      name: player.playerName,
+      teamName: player.teamName,
+      isResolved: true,
+    };
+  };
+
   const isSetFullyPopulated = (setData: any): boolean => {
     return Boolean(
       Array.isArray(setData?.slots) &&
         setData.slots.length >= 2 &&
         setData.slots[0]?.entrant &&
         setData.slots[1]?.entrant
+    );
+  };
+
+  const makePlayer = (setData: any, i: 0 | 1): Player => {
+    const slot = setData.slots[i];
+    const entrant = slot.entrant;
+    const participant = entrant.participants?.[0];
+    const user = participant?.user;
+
+    const twitter =
+      user?.authorizations?.find(
+        (authorization: any) => authorization.type === "TWITTER"
+      )?.externalUsername ?? "";
+
+    return {
+      id: i + 1,
+      playerName: entrant.name.replace(/^.*\s\|\s/, ""),
+      teamName: entrant.name.includes(" | ")
+        ? entrant.name.replace(/\|.*/, "").trim()
+        : "",
+      score: 0,
+      isLosersBracket:
+        isGrandFinalReset(setData) ||
+        (isGrandFinal(setData) && i === 1),
+      startId: entrant.id.toString(),
+      xHandle: twitter,
+      pronouns: user?.genderPronoun ?? "",
+      seed: entrant.initialSeedNum,
+      teammates: [],
+    };
+  };
+
+  const clonePlayersForGrandFinalReset = (): [Player, Player] => {
+    return [
+      {
+        ...$players[0],
+        id: 1,
+        score: 0,
+        isLosersBracket: true,
+        teammates: $players[0].teammates?.map((teammate) => ({
+          ...teammate,
+        })),
+      },
+      {
+        ...$players[1],
+        id: 2,
+        score: 0,
+        isLosersBracket: true,
+        teammates: $players[1].teammates?.map((teammate) => ({
+          ...teammate,
+        })),
+      },
+    ];
+  };
+
+  const loadSetOntoScoreboard = async (
+    setData: any,
+    playerOverride: [Player, Player] | null = null
+  ): Promise<boolean> => {
+    if (!setData?.id) {
+      return false;
+    }
+
+    if (!playerOverride && !isSetFullyPopulated(setData)) {
+      return false;
+    }
+
+    currentSetId.set(setData.id.toString());
+    currentStartGGSet = setData;
+
+    gameInfo.update((currentGameInfo) => ({
+      ...currentGameInfo,
+      round: getDisplayRound(setData),
+    }));
+
+    if (playerOverride) {
+      players.set([
+        {
+          ...playerOverride[0],
+          id: 1,
+          score: 0,
+          isLosersBracket: true,
+        },
+        {
+          ...playerOverride[1],
+          id: 2,
+          score: 0,
+          isLosersBracket: true,
+        },
+      ]);
+    } else {
+      players.set([
+        makePlayer(setData, 0),
+        makePlayer(setData, 1),
+      ]);
+    }
+
+    return updateScoreboard();
+  };
+
+  const findGrandFinalResetSet = async (
+    affectedSets: any[],
+    phaseGroupId: string | null
+  ): Promise<any | null> => {
+    const affectedReset = affectedSets.find(
+      (setData: any) => isGrandFinalReset(setData)
+    );
+
+    if (affectedReset) {
+      return affectedReset;
+    }
+
+    if (!phaseGroupId) {
+      return null;
+    }
+
+    const phaseSets = await fetchPhaseGroupSets(
+      phaseGroupId,
+      true
+    );
+
+    return (
+      phaseSets.find(
+        (setData: any) =>
+          isGrandFinalReset(setData) &&
+          setData?.state !== 3
+      ) ??
+      phaseSets.find(
+        (setData: any) => isGrandFinalReset(setData)
+      ) ??
+      null
     );
   };
 
@@ -283,16 +543,34 @@
 
     const normalizedSets = Array.isArray(sets) ? sets : [];
 
-    const streamQueue: QueuedMatch[] = normalizedSets.map((setData: any) => {
-      const leftPlayer = getQueuedPlayer(setData?.slots?.[0]);
-      const rightPlayer = getQueuedPlayer(setData?.slots?.[1]);
+    const streamQueue: QueuedMatch[] = normalizedSets.map(
+      (setData: any) => {
+        const isForcedReset =
+          forcedGrandFinalResetSet?.id?.toString() ===
+            setData?.id?.toString() &&
+          preservedGrandFinalResetPlayers !== null;
 
-      return {
-        id: setData?.id?.toString() ?? "",
-        game: setData?.event?.videogame?.name ?? "Unknown Game",
-        players: [leftPlayer, rightPlayer],
-      };
-    });
+        const leftPlayer = isForcedReset
+          ? getQueuedPlayerFromPlayer(
+              preservedGrandFinalResetPlayers![0]
+            )
+          : getQueuedPlayer(setData?.slots?.[0]);
+
+        const rightPlayer = isForcedReset
+          ? getQueuedPlayerFromPlayer(
+              preservedGrandFinalResetPlayers![1]
+            )
+          : getQueuedPlayer(setData?.slots?.[1]);
+
+        const match: QueuedMatch = {
+          id: setData?.id?.toString() ?? "",
+          game: setData?.event?.videogame?.name ?? "Unknown Game",
+          players: [leftPlayer, rightPlayer],
+        };
+
+        return match;
+      }
+    );
 
     const db = getDatabase(firebase);
     const reference = ref(db, `streamQueue/${streamName}`);
@@ -331,13 +609,7 @@
         }
       );
 
-      if (res.data?.errors?.length) {
-        throw new Error(
-          res.data.errors
-            .map((error: any) => error.message)
-            .join("; ")
-        );
-      }
+      throwGraphQLErrors(res);
 
       const queue = Array.isArray(res.data?.data?.streamQueue)
         ? res.data.data.streamQueue
@@ -358,15 +630,61 @@
         ? stream.sets
         : [];
 
-      const visibleSets =
+      let visibleSets =
         awaitingNextSetAfterId !== null
           ? startGGSetList.filter(
               (setData: any) =>
                 setData?.id?.toString() !== awaitingNextSetAfterId
             )
-          : startGGSetList;
+          : [...startGGSetList];
+
+      if (
+        !forcedGrandFinalResetSet &&
+        pendingGrandFinalResetPhaseGroupId
+      ) {
+        try {
+          const resetSet = await findGrandFinalResetSet(
+            visibleSets,
+            pendingGrandFinalResetPhaseGroupId
+          );
+
+          if (resetSet) {
+            forcedGrandFinalResetSet = resetSet;
+            pendingGrandFinalResetPhaseGroupId = null;
+          }
+        } catch {}
+      }
+
+      if (forcedGrandFinalResetSet) {
+        visibleSets = [
+          forcedGrandFinalResetSet,
+          ...visibleSets.filter(
+            (setData: any) =>
+              setData?.id?.toString() !==
+              forcedGrandFinalResetSet?.id?.toString()
+          ),
+        ];
+      }
+
+      lastVisibleStreamSets = visibleSets;
 
       await updateStreamQueue(visibleSets);
+
+      const nextSet = visibleSets[0];
+
+      const isForcedReset =
+        Boolean(nextSet) &&
+        forcedGrandFinalResetSet?.id?.toString() ===
+          nextSet?.id?.toString() &&
+        preservedGrandFinalResetPlayers !== null;
+
+      nextMatchHasTBD.set(
+        Boolean(
+          nextSet &&
+          !isForcedReset &&
+          !isSetFullyPopulated(nextSet)
+        )
+      );
 
       const shouldLoadMatch =
         shouldUpdateScoreboard ||
@@ -376,55 +694,24 @@
         return;
       }
 
-      const nextSet = visibleSets[0];
-
       if (!nextSet) {
         return;
       }
 
-      if (!isSetFullyPopulated(nextSet)) {
+      if (!isForcedReset && !isSetFullyPopulated(nextSet)) {
         return;
       }
 
-      const makePlayer = (i: 0 | 1): Player => {
-        const slot = nextSet.slots[i];
-        const entrant = slot.entrant;
-        const participant = entrant.participants?.[0];
-        const user = participant?.user;
-
-        const twitter =
-          user?.authorizations?.find(
-            (authorization: any) =>
-              authorization.type === "TWITTER"
-          )?.externalUsername ?? "";
-
-        return {
-          id: i + 1,
-          playerName: entrant.name.replace(/^.*\s\|\s/, ""),
-          teamName: entrant.name.includes(" | ")
-            ? entrant.name.replace(/\|.*/, "").trim()
-            : "",
-          score: 0,
-          isLosersBracket: false,
-          startId: entrant.id.toString(),
-          xHandle: twitter,
-          pronouns: user?.genderPronoun ?? "",
-          seed: entrant.initialSeedNum,
-          teammates: [],
-        };
-      };
-
-      currentSetId.set(nextSet.id.toString());
-
-      players.set([
-        makePlayer(0),
-        makePlayer(1),
-      ]);
-
-      const scoreboardUpdated = await updateScoreboard();
+      const scoreboardUpdated = await loadSetOntoScoreboard(
+        nextSet,
+        isForcedReset
+          ? preservedGrandFinalResetPlayers
+          : null
+      );
 
       if (scoreboardUpdated) {
         awaitingNextSetAfterId = null;
+        nextMatchHasTBD.set(false);
       }
     } catch (err: any) {
       errMsg.set(
@@ -444,7 +731,6 @@
       currentPlayers.map((player) => ({
         ...player,
         score: 0,
-        isLosersBracket: false,
       }))
     );
 
@@ -465,6 +751,8 @@
     if (targetIndex === -1) {
       return;
     }
+
+    isUserInput.set(true);
 
     players.update((currentPlayers) =>
       currentPlayers.map((player, index) => {
@@ -504,27 +792,37 @@
 
     const submittedSetId = $currentSetId;
 
-    const gameData: any[] = [];
-
-    const winnerId: string =
+    const winnerIndex =
       $players[0].score > $players[1].score
-        ? $players[0].startId
-        : $players[1].startId;
+        ? 0
+        : 1;
 
-    const loserId: string =
-      $players[0].score < $players[1].score
-        ? $players[0].startId
-        : $players[1].startId;
+    const loserIndex = winnerIndex === 0 ? 1 : 0;
 
-    const winnerScore = Math.max(
-      $players[0].score,
-      $players[1].score
-    );
+    const winnerPlayer = $players[winnerIndex];
+    const loserPlayer = $players[loserIndex];
 
-    const loserScore = Math.min(
-      $players[0].score,
-      $players[1].score
-    );
+    const winnerId = winnerPlayer.startId;
+    const loserId = loserPlayer.startId;
+
+    const winnerScore = winnerPlayer.score;
+    const loserScore = loserPlayer.score;
+
+    const needsGrandFinalReset =
+      isGrandFinal(currentStartGGSet) &&
+      winnerPlayer.isLosersBracket;
+
+    const submittingGrandFinalReset =
+      isGrandFinalReset(currentStartGGSet);
+
+    const grandFinalPlayers = needsGrandFinalReset
+      ? clonePlayersForGrandFinalReset()
+      : null;
+
+    const phaseGroupId =
+      currentStartGGSet?.phaseGroup?.id?.toString() ?? null;
+
+    const gameData: any[] = [];
 
     let gameNum = 1;
 
@@ -564,6 +862,42 @@
           gameData: $gameData
         ) {
           id
+          fullRoundText
+          round
+          state
+          phaseGroup {
+            id
+          }
+          slots {
+            id
+            entrant {
+              id
+              team {
+                id
+                name
+              }
+              name
+              initialSeedNum
+              participants {
+                prefix
+                user {
+                  authorizations {
+                    externalUsername
+                    type
+                  }
+                  genderPronoun
+                }
+              }
+            }
+          }
+          event {
+            id
+            videogame {
+              name
+              displayName
+              id
+            }
+          }
         }
       }
     `;
@@ -583,16 +917,67 @@
         }
       );
 
-      if (res.data?.errors?.length) {
-        throw new Error(
-          res.data.errors
-            .map((error: any) => error.message)
-            .join("; ")
-        );
+      throwGraphQLErrors(res);
+
+      const affectedSets = Array.isArray(
+        res.data?.data?.reportBracketSet
+      )
+        ? res.data.data.reportBracketSet
+        : [];
+
+      if (submittingGrandFinalReset) {
+        forcedGrandFinalResetSet = null;
+        preservedGrandFinalResetPlayers = null;
+        pendingGrandFinalResetPhaseGroupId = null;
+      }
+
+      if (needsGrandFinalReset && grandFinalPlayers) {
+        preservedGrandFinalResetPlayers = grandFinalPlayers;
+        pendingGrandFinalResetPhaseGroupId = phaseGroupId;
+
+        let resetSet: any | null = null;
+
+        try {
+          resetSet = await findGrandFinalResetSet(
+            affectedSets,
+            phaseGroupId
+          );
+        } catch {
+          resetSet = null;
+        }
+
+        if (resetSet) {
+          forcedGrandFinalResetSet = resetSet;
+          pendingGrandFinalResetPhaseGroupId = null;
+          awaitingNextSetAfterId = null;
+          nextMatchHasTBD.set(false);
+
+          const resetQueue = [
+            resetSet,
+            ...lastVisibleStreamSets.filter(
+              (setData: any) =>
+                setData?.id?.toString() !== submittedSetId &&
+                setData?.id?.toString() !==
+                  resetSet?.id?.toString()
+            ),
+          ];
+
+          lastVisibleStreamSets = resetQueue;
+
+          await updateStreamQueue(resetQueue);
+
+          await loadSetOntoScoreboard(
+            resetSet,
+            grandFinalPlayers
+          );
+
+          return;
+        }
       }
 
       awaitingNextSetAfterId = submittedSetId;
       currentSetId.set("");
+      currentStartGGSet = null;
 
       if ($tournamentId) {
         await retrieveStreamQueue(false);
@@ -667,7 +1052,13 @@
   const getScoreboard = (): void => {
     tournamentId.set("");
     currentSetId.set("");
+    nextMatchHasTBD.set(false);
     awaitingNextSetAfterId = null;
+    currentStartGGSet = null;
+    forcedGrandFinalResetSet = null;
+    preservedGrandFinalResetPlayers = null;
+    pendingGrandFinalResetPhaseGroupId = null;
+    lastVisibleStreamSets = [];
 
     const database = getDatabase(firebase);
     const reference = ref(
@@ -835,6 +1226,14 @@
         </div>
       {/if}
     </div>
+
+    {#if $scoreboardId && $nextMatchHasTBD}
+      <div class="tbd-notice">
+        The next match is still waiting on one or more players to be determined.
+        The scoreboard is holding the current match and will advance automatically
+        once both players are available.
+      </div>
+    {/if}
   {:else if $scoreboards.length === 0}
     <p class="error">
       No scoreboards found. Please create a scoreboard first.
@@ -883,8 +1282,7 @@
                       <input
                         type="text"
                         bind:value={teammate.name}
-                        on:input={() =>
-                          isUserInput.set(true)}
+                        on:input={() => isUserInput.set(true)}
                       />
                     {/each}
                   </div>
@@ -948,16 +1346,14 @@
                     {#if $isTeams}
                       <button
                         type="button"
-                        on:click={() =>
-                          rotateTeammates("left")}
+                        on:click={() => rotateTeammates("left")}
                       >
                         Rotate
                       </button>
 
                       <button
                         type="button"
-                        on:click={() =>
-                          eliminatePlayer("left")}
+                        on:click={() => eliminatePlayer("left")}
                       >
                         Eliminate
                       </button>
@@ -968,10 +1364,7 @@
                     <button
                       type="button"
                       class="plus"
-                      on:click={() => {
-                        updateScore("left", "+");
-                        isUserInput.set(true);
-                      }}
+                      on:click={() => updateScore("left", "+")}
                     >
                       +
                     </button>
@@ -979,10 +1372,7 @@
                     <button
                       type="button"
                       class="minus"
-                      on:click={() => {
-                        updateScore("left", "-");
-                        isUserInput.set(true);
-                      }}
+                      on:click={() => updateScore("left", "-")}
                     >
                       -
                     </button>
@@ -1046,8 +1436,7 @@
                       <input
                         type="text"
                         bind:value={teammate.name}
-                        on:input={() =>
-                          isUserInput.set(true)}
+                        on:input={() => isUserInput.set(true)}
                       />
                     {/each}
                   </div>
@@ -1111,16 +1500,14 @@
                     {#if $isTeams}
                       <button
                         type="button"
-                        on:click={() =>
-                          rotateTeammates("right")}
+                        on:click={() => rotateTeammates("right")}
                       >
                         Rotate
                       </button>
 
                       <button
                         type="button"
-                        on:click={() =>
-                          eliminatePlayer("right")}
+                        on:click={() => eliminatePlayer("right")}
                       >
                         Eliminate
                       </button>
@@ -1131,10 +1518,7 @@
                     <button
                       type="button"
                       class="plus"
-                      on:click={() => {
-                        updateScore("right", "+");
-                        isUserInput.set(true);
-                      }}
+                      on:click={() => updateScore("right", "+")}
                     >
                       +
                     </button>
@@ -1142,10 +1526,7 @@
                     <button
                       type="button"
                       class="minus"
-                      on:click={() => {
-                        updateScore("right", "-");
-                        isUserInput.set(true);
-                      }}
+                      on:click={() => updateScore("right", "-")}
                     >
                       -
                     </button>
@@ -1261,6 +1642,15 @@
     text-align: left;
     max-width: 720px;
     margin: 0 auto;
+  }
+
+  .tbd-notice {
+    margin: 15px 0 20px;
+    padding: 12px 15px;
+    border-radius: 5px;
+    background: #ffed97;
+    color: #280137;
+    font-weight: bold;
   }
 
   .player-one,

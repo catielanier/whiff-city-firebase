@@ -8,12 +8,12 @@
 
   export let stream: string;
 
-  const getPlayerName = (player: QueuedPlayer): string => {
-    if (!player.isResolved) {
-      return "TBD";
-    }
+  const isPlayerResolved = (player: QueuedPlayer): boolean => {
+    return player.isResolved !== false;
+  };
 
-    return player.name;
+  const getPlayerName = (player: QueuedPlayer): string => {
+    return isPlayerResolved(player) ? player.name : "TBD";
   };
 
   onMount(() => {
@@ -65,7 +65,7 @@
           </div>
 
           <div>
-            {#if match.players[0].isResolved}
+            {#if isPlayerResolved(match.players[0])}
               <span>{match.players[0].teamName}</span>
             {/if}
 
@@ -73,7 +73,7 @@
           </div>
 
           <div>
-            {#if match.players[1].isResolved}
+            {#if isPlayerResolved(match.players[1])}
               <span>{match.players[1].teamName}</span>
             {/if}
 
