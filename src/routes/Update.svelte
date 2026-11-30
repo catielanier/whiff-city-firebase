@@ -4,7 +4,7 @@
   import { get, getDatabase, ref, set, update } from "firebase/database";
   import { onMount } from "svelte";
   import { Link } from "svelte-routing";
-  import { derived, writable } from "svelte/store";
+  import { writable } from "svelte/store";
   import { games, header } from "../utils/data";
   import { firebase } from "../utils/firebase";
   import {
@@ -23,67 +23,260 @@
     UpdateData,
   } from "../utils/types";
 
+  interface GrandFinalResetContext {
+    tournamentId: string;
+    phaseGroupId: string;
+    submittedSetId: string;
+    players: [Player, Player];
+  }
+
   const players = writable<Player[]>([]);
   const commentators = writable<Commentator[]>([]);
   const scoreboardId = writable<string>("");
   const scoreboards = writable<ScoreboardsSimple[]>([]);
   const gameInfo = writable<GameInfo>({ title: "sf6", round: "" });
   const isTeams = writable<boolean>(false);
-  const isUserInput = writable<boolean>(false);
   const tournamentUrl = writable<string>("");
   const tournamentId = writable<string>("");
   const currentSetId = writable<string>("");
   const streamChannel = writable<string>("");
   const leftTeammates = writable<string[]>([]);
   const rightTeammates = writable<string[]>([]);
+  const queueBusy = writable<boolean>(false);
+  const isTransitioning = writable<boolean>(false);
   const isLoading = writable<boolean>(false);
   const errMsg = writable<string | null>(null);
   const nextMatchHasTBD = writable<boolean>(false);
+  const awaitingMatchLoad = writable<boolean>(false);
 
-  let awaitingNextSetAfterId: string | null = null;
-  let isRetrievingStreamQueue = false;
+  const grandFinalResetContext = writable<GrandFinalResetContext | null>(null);
+
   let currentStartGGSet: any | null = null;
   let forcedGrandFinalResetSet: any | null = null;
-  let preservedGrandFinalResetPlayers: [Player, Player] | null = null;
-  let pendingGrandFinalResetPhaseGroupId: string | null = null;
   let lastVisibleStreamSets: any[] = [];
-  let queueOrderOverride: string[] | null = null;
+  let queueOrderOverride: string[] = [];
+  let queueOrderInitialized = false;
+  let activeTournamentSlug = "";
+  let scoreboardWrite: Promise<boolean> = Promise.resolve(true);
 
-  const phaseGroupSetsCache = new Map<string, any[]>();
+  const submittedSetIds = new Set<string>();
 
-  const applyQueueOrderOverride = (sets: any[]): any[] => {
-    if (!queueOrderOverride?.length) {
-      return sets;
+  const getSetId = (setData: any): string => {
+    return setData?.id?.toString() ?? "";
+  };
+
+  const getPhaseGroupId = (setData: any): string => {
+    return setData?.phaseGroup?.id?.toString() ?? "";
+  };
+
+  const normalizeScore = (score: number): number => {
+    return Number.isFinite(score) ? Math.max(0, Math.floor(score)) : 0;
+  };
+
+  const serializeFirebaseData = <T,>(data: T): T => {
+    return JSON.parse(JSON.stringify(data));
+  };
+
+  const copyScene = (scene: string): void => {
+    navigator.clipboard.writeText(
+      `${window.location.origin}/${scene}/${$scoreboardId}`,
+    );
+  };
+
+  const writeScoreboard = (
+    updatedPlayers: Player[],
+    updatedGameInfo: GameInfo,
+  ): Promise<boolean> => {
+    if (!$scoreboardId || updatedPlayers.length < 2) {
+      return Promise.resolve(false);
     }
 
-    const setsById = new Map(
-      sets.map((setData: any) => [setData.id.toString(), setData]),
+    const db = getDatabase(firebase);
+    const reference = ref(db, `/scoreboards/${$scoreboardId}`);
+
+    const updateInfo: UpdateData = serializeFirebaseData({
+      players: updatedPlayers.map((player) => ({
+        ...player,
+        score: normalizeScore(player.score),
+      })),
+      commentators: $commentators,
+      gameInfo: updatedGameInfo,
+      startGGUri: $tournamentUrl,
+    });
+
+    scoreboardWrite = scoreboardWrite
+      .catch(() => false)
+      .then(async () => {
+        try {
+          await update(reference, updateInfo);
+          return true;
+        } catch (err: any) {
+          errMsg.set(err?.message ?? "Error updating scoreboard.");
+          return false;
+        }
+      });
+
+    return scoreboardWrite;
+  };
+
+  const updateScoreboard = (): Promise<boolean> => {
+    return writeScoreboard($players, $gameInfo);
+  };
+
+  const debouncedUpdate = debounce(() => {
+    void updateScoreboard();
+  }, 3000);
+
+  const scheduleScoreboardUpdate = (): void => {
+    debouncedUpdate();
+  };
+
+  const runQueueOperation = async (
+    operation: () => Promise<void>,
+    transition = false,
+  ): Promise<void> => {
+    if ($queueBusy) {
+      return;
+    }
+
+    queueBusy.set(true);
+    isLoading.set(true);
+    isTransitioning.set(transition);
+    errMsg.set(null);
+
+    try {
+      await operation();
+    } catch (err: any) {
+      errMsg.set(err?.message ?? "Unable to complete stream queue operation.");
+    } finally {
+      queueBusy.set(false);
+      isLoading.set(false);
+      isTransitioning.set(false);
+    }
+  };
+
+  const throwGraphQLErrors = (response: any): void => {
+    if (!response.data?.errors?.length) {
+      return;
+    }
+
+    throw new Error(
+      response.data.errors.map((error: any) => error.message).join("; "),
+    );
+  };
+
+  const startGGRequest = async (
+    query: string,
+    variables: Record<string, any>,
+  ): Promise<any> => {
+    const response = await axios.post(
+      "https://api.start.gg/gql/alpha",
+      {
+        query,
+        variables,
+      },
+      {
+        headers: header,
+        timeout: 15000,
+      },
     );
 
-    const orderedSets = queueOrderOverride
-      .map((setId) => setsById.get(setId))
-      .filter(Boolean);
+    throwGraphQLErrors(response);
 
-    const orderedIds = new Set(
-      orderedSets.map((setData: any) => setData.id.toString()),
+    if (!response.data?.data) {
+      throw new Error("Start.gg returned no response data.");
+    }
+
+    return response.data.data;
+  };
+
+  const generateSlug = (): string => {
+    return $tournamentUrl
+      .trim()
+      .replace(/^https?:\/\/(?:www\.)?start\.gg\//i, "")
+      .replace(/\/+$/, "")
+      .split("?")[0];
+  };
+
+  const normalizeRoundText = (roundText: string | null | undefined): string => {
+    return (roundText ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  };
+
+  const isGrandFinal = (setData: any): boolean => {
+    const roundText = normalizeRoundText(setData?.fullRoundText);
+
+    return roundText === "grandfinal" || roundText === "grandfinals";
+  };
+
+  const isGrandFinalReset = (setData: any): boolean => {
+    const roundText = normalizeRoundText(setData?.fullRoundText);
+
+    return roundText === "grandfinalreset" || roundText === "grandfinalsreset";
+  };
+
+  const getDisplayRound = (setData: any): string => {
+    switch (normalizeRoundText(setData?.fullRoundText)) {
+      case "winnerssemifinal":
+      case "winnerssemifinals":
+      case "winnerssemis":
+        return "Winners Semis";
+
+      case "winnersfinal":
+      case "winnersfinals":
+        return "Winners Finals";
+
+      case "losersquarterfinal":
+      case "losersquarterfinals":
+      case "losersquarters":
+      case "losersqtrs":
+        return "Losers Qtrs";
+
+      case "loserssemifinal":
+      case "loserssemifinals":
+      case "loserssemis":
+        return "Losers Semis";
+
+      case "losersfinal":
+      case "losersfinals":
+        return "Losers Finals";
+
+      case "grandfinal":
+      case "grandfinals":
+      case "grandfinalreset":
+      case "grandfinalsreset":
+        return "Grand Finals";
+
+      default:
+        return "Pools";
+    }
+  };
+
+  const isCompletedSet = (setData: any): boolean => {
+    return (
+      Number(setData?.state) === 3 || submittedSetIds.has(getSetId(setData))
     );
+  };
 
-    const newSets = sets.filter(
-      (setData: any) => !orderedIds.has(setData.id.toString()),
+  const isSetFullyPopulated = (setData: any): boolean => {
+    return Boolean(
+      Array.isArray(setData?.slots) &&
+        setData.slots.length >= 2 &&
+        setData.slots[0]?.entrant?.id != null &&
+        setData.slots[1]?.entrant?.id != null,
     );
+  };
 
-    const reconciled = [...orderedSets, ...newSets];
-
-    queueOrderOverride = reconciled.length
-      ? reconciled.map((setData: any) => setData.id.toString())
-      : null;
-
-    return reconciled;
+  const isForcedReset = (setData: any): boolean => {
+    return Boolean(
+      forcedGrandFinalResetSet &&
+        $grandFinalResetContext &&
+        getSetId(forcedGrandFinalResetSet) === getSetId(setData),
+    );
   };
 
   const dependsOnSet = (
     candidateSet: any,
-    prerequisteSetId: string,
+    prerequisiteSetId: string,
   ): boolean => {
     if (!Array.isArray(candidateSet?.slots)) {
       return false;
@@ -101,360 +294,83 @@
 
     return (
       unresolvedSlot?.prereqType?.toLowerCase() === "set" &&
-      unresolvedSlot?.prereqId?.toString() === prerequisteSetId
+      unresolvedSlot?.prereqId?.toString() === prerequisiteSetId
     );
   };
 
-  const rotateStreamQueue = async (): Promise<void> => {
-    if (lastVisibleStreamSets.length < 2) {
-      errMsg.set("There is now other match available to rotate to.");
+  const restoreQueueOrder = async (): Promise<void> => {
+    if (queueOrderInitialized) {
       return;
     }
 
-    const currentSet = lastVisibleStreamSets[0];
-    const followingSet = lastVisibleStreamSets[1];
+    const streamName = $streamChannel.trim();
 
-    const shouldMoveFollowingSet =
-      followingSet && dependsOnSet(followingSet, currentSet.id.toString());
-
-    const moveCount = shouldMoveFollowingSet ? 2 : 1;
-
-    if (lastVisibleStreamSets.length < moveCount) {
-      errMsg.set("There is now other match available to rotate to.");
-      return;
+    if (!streamName) {
+      throw new Error("No stream channel is configured for this scoreboard.");
     }
-
-    const movedSets = lastVisibleStreamSets.slice(0, moveCount);
-
-    const remainingSets = lastVisibleStreamSets.slice(moveCount);
-
-    const reorderedSets = [...remainingSets, ...movedSets];
-
-    lastVisibleStreamSets = reorderedSets;
-
-    queueOrderOverride = reorderedSets.map((setData: any) =>
-      setData.id.toString(),
-    );
-
-    await updateStreamQueue(reorderedSets);
-
-    const nextSet = reorderedSets[0];
-
-    const isForcedReset =
-      forcedGrandFinalResetSet?.id?.toString === nextSet?.id?.toString() &&
-      preservedGrandFinalResetPlayers !== null;
-
-    nextMatchHasTBD.set(
-      Boolean(nextSet && !isForcedReset && !isSetFullyPopulated(nextSet)),
-    );
-    if (!isForcedReset && !isSetFullyPopulated(nextSet)) {
-      currentSetId.set("");
-      return;
-    }
-
-    await loadSetOntoScoreboard(
-      nextSet,
-      isForcedReset ? preservedGrandFinalResetPlayers : null,
-    );
-  };
-
-  const copyScene = (scene: string): void => {
-    navigator.clipboard.writeText(
-      `${window.location.origin}/${scene}/${$scoreboardId}`,
-    );
-  };
-
-  const updateScoreboard = async (): Promise<boolean> => {
-    if (!$scoreboardId || $players.length < 2) {
-      return false;
-    }
-
-    isLoading.set(true);
-
-    const normalizedPlayers = $players.map((player) => ({
-      ...player,
-      score:
-        Number.isFinite(player.score) && player.score >= 0 ? player.score : 0,
-    }));
-
-    const updateInfo: UpdateData = {
-      players: normalizedPlayers,
-      commentators: $commentators,
-      gameInfo: $gameInfo!,
-      startGGUri: $tournamentUrl,
-    };
 
     const db = getDatabase(firebase);
-    const reference = ref(db, `/scoreboards/${$scoreboardId}`);
+    const reference = ref(db, `/streamQueue/${streamName}`);
+    const snapshot = await get(reference);
+    const value = snapshot.val();
 
-    try {
-      await update(reference, updateInfo);
-      return true;
-    } catch {
-      errMsg.set("Error updating info. Try again.");
-      return false;
-    } finally {
-      isLoading.set(false);
-    }
-  };
-
-  const combined = derived(
-    [players, commentators, gameInfo],
-    ([$players, $commentators, $gameInfo]) => {
-      return {
-        players: $players,
-        commentators: $commentators,
-        gameInfo: $gameInfo,
-      };
-    },
-  );
-
-  const debouncedUpdate = debounce(updateScoreboard, 3000);
-
-  combined.subscribe(() => {
-    if ($isUserInput) {
-      debouncedUpdate();
-      isUserInput.set(false);
-    }
-  });
-
-  const generateSlug = (): string => {
-    return $tournamentUrl.replace("https://www.start.gg/", "");
-  };
-
-  const throwGraphQLErrors = (response: any): void => {
-    if (!response.data?.errors?.length) {
-      return;
-    }
-
-    throw new Error(
-      response.data.errors.map((error: any) => error.message).join("; "),
-    );
-  };
-
-  const normalizeRoundText = (roundText: string | null | undefined): string => {
-    return (roundText ?? "")
-      .trim()
-      .toLowerCase()
-      .replace(/-/g, " ")
-      .replace(/\s+/g, " ");
-  };
-
-  const isGrandFinal = (setData: any): boolean => {
-    const roundText = normalizeRoundText(setData?.fullRoundText);
-
-    return roundText === "grand final" || roundText === "grand finals";
-  };
-
-  const isGrandFinalReset = (setData: any): boolean => {
-    const roundText = normalizeRoundText(setData?.fullRoundText);
-
-    return (
-      roundText === "grand final reset" || roundText === "grand finals reset"
-    );
-  };
-
-  const getDisplayRound = (setData: any): string => {
-    const roundText = normalizeRoundText(setData?.fullRoundText);
-
-    switch (roundText) {
-      case "winners semi final":
-      case "winners semifinal":
-      case "winners semi finals":
-      case "winners semifinals":
-        return "Winners Semis";
-
-      case "winners final":
-      case "winners finals":
-        return "Winners Finals";
-
-      case "losers quarter final":
-      case "losers quarterfinal":
-      case "losers quarter finals":
-      case "losers quarterfinals":
-        return "Losers Qtrs";
-
-      case "losers semi final":
-      case "losers semifinal":
-      case "losers semi finals":
-      case "losers semifinals":
-        return "Losers Semis";
-
-      case "losers final":
-      case "losers finals":
-        return "Losers Finals";
-
-      case "grand final":
-      case "grand finals":
-      case "grand final reset":
-      case "grand finals reset":
-        return "Grand Finals";
-
-      default:
-        return "Pools";
-    }
-  };
-
-  const fetchPhaseGroupSets = async (
-    phaseGroupId: string,
-    forceRefresh = false,
-  ): Promise<any[]> => {
-    if (!forceRefresh && phaseGroupSetsCache.has(phaseGroupId)) {
-      return phaseGroupSetsCache.get(phaseGroupId) ?? [];
-    }
-
-    const res = await axios.post(
-      "https://api.start.gg/gql/alpha",
-      {
-        query: phaseGroupSetsQuery,
-        variables: {
-          phaseGroupId,
-        },
-      },
-      {
-        headers: header,
-        timeout: 15000,
-      },
-    );
-
-    throwGraphQLErrors(res);
-
-    const sets = Array.isArray(res.data?.data?.phaseGroup?.sets?.nodes)
-      ? res.data.data.phaseGroup.sets.nodes
+    const storedQueue: QueuedMatch[] = value
+      ? Array.isArray(value)
+        ? value
+        : Object.values(value)
       : [];
 
-    phaseGroupSetsCache.set(phaseGroupId, sets);
+    queueOrderOverride = storedQueue
+      .filter((match) => Boolean(match?.id))
+      .map((match) => match.id.toString());
 
-    return sets;
+    queueOrderInitialized = true;
   };
 
-  const retrieveTournament = async (): Promise<void> => {
-    isLoading.set(true);
-    errMsg.set(null);
+  const applyQueueOrderOverride = (sets: any[]): any[] => {
+    const setsById = new Map<string, any>();
 
-    const slug = generateSlug();
+    sets.forEach((setData) => {
+      const id = getSetId(setData);
 
-    try {
-      const res = await axios.post(
-        "https://api.start.gg/gql/alpha",
-        {
-          query: tournamentQuery,
-          variables: { slug },
-        },
-        {
-          headers: header,
-          timeout: 15000,
-        },
-      );
-
-      throwGraphQLErrors(res);
-
-      const id = res.data?.data?.tournament?.id;
-
-      if (!id) {
-        throw new Error("Unable to retrieve tournament from Start.gg.");
+      if (id && !isCompletedSet(setData)) {
+        setsById.set(id, setData);
       }
-
-      tournamentId.set(id.toString());
-
-      await retrieveStreamQueue();
-    } catch (err: any) {
-      errMsg.set(
-        err?.message ?? "Unable to retrieve tournament from Start.gg.",
-      );
-    } finally {
-      isLoading.set(false);
-    }
-  };
-
-  const rotateTeammates = (side: string): void => {
-    const playerIndex = side === "left" ? 0 : side === "right" ? 1 : -1;
-
-    if (playerIndex === -1) {
-      return;
-    }
-
-    players.update((currentPlayers) => {
-      if (!currentPlayers[playerIndex]) {
-        return currentPlayers;
-      }
-
-      const updatedPlayers = [...currentPlayers];
-      const player = updatedPlayers[playerIndex];
-      const teammates = [...(player.teammates ?? [])];
-
-      if (!teammates.length) {
-        return currentPlayers;
-      }
-
-      const prevPlayer: Teammate = {
-        name: player.playerName,
-        isEliminated: false,
-      };
-
-      const nextPlayer = teammates.shift();
-
-      if (!nextPlayer) {
-        return currentPlayers;
-      }
-
-      teammates.push(prevPlayer);
-
-      updatedPlayers[playerIndex] = {
-        ...player,
-        playerName: nextPlayer.name,
-        teammates,
-      };
-
-      return updatedPlayers;
     });
 
-    void updateScoreboard();
-  };
+    const orderedSets: any[] = [];
 
-  const eliminatePlayer = (side: string): void => {
-    const playerIndex = side === "left" ? 0 : side === "right" ? 1 : -1;
-
-    if (playerIndex === -1) {
-      return;
-    }
-
-    players.update((currentPlayers) => {
-      if (!currentPlayers[playerIndex]) {
-        return currentPlayers;
+    queueOrderOverride.forEach((setId) => {
+      if (!setsById.has(setId)) {
+        return;
       }
 
-      const updatedPlayers = [...currentPlayers];
-      const player = updatedPlayers[playerIndex];
-      const teammates = [...(player.teammates ?? [])];
-
-      if (!teammates.length) {
-        return currentPlayers;
-      }
-
-      const prevPlayer: Teammate = {
-        name: player.playerName,
-        isEliminated: true,
-      };
-
-      const nextPlayer = teammates.shift();
-
-      if (!nextPlayer) {
-        return currentPlayers;
-      }
-
-      teammates.push(prevPlayer);
-
-      updatedPlayers[playerIndex] = {
-        ...player,
-        playerName: nextPlayer.name,
-        teammates,
-      };
-
-      return updatedPlayers;
+      orderedSets.push(setsById.get(setId));
+      setsById.delete(setId);
     });
 
-    void updateScoreboard();
+    return [...orderedSets, ...Array.from(setsById.values())];
+  };
+
+  const prioritizeGrandFinalReset = (sets: any[]): any[] => {
+    if (!forcedGrandFinalResetSet) {
+      return sets;
+    }
+
+    const resetId = getSetId(forcedGrandFinalResetSet);
+
+    const refreshedReset = sets.find(
+      (setData) => getSetId(setData) === resetId,
+    );
+
+    if (refreshedReset) {
+      forcedGrandFinalResetSet = refreshedReset;
+    }
+
+    return [
+      forcedGrandFinalResetSet,
+      ...sets.filter((setData) => getSetId(setData) !== resetId),
+    ];
   };
 
   const getQueuedPlayer = (slot: any): QueuedPlayer => {
@@ -490,20 +406,11 @@
     };
   };
 
-  const isSetFullyPopulated = (setData: any): boolean => {
-    return Boolean(
-      Array.isArray(setData?.slots) &&
-        setData.slots.length >= 2 &&
-        setData.slots[0]?.entrant &&
-        setData.slots[1]?.entrant,
-    );
-  };
-
   const makePlayer = (setData: any, i: 0 | 1): Player => {
-    const slot = setData.slots[i];
-    const entrant = slot.entrant;
+    const entrant = setData.slots[i].entrant;
     const participant = entrant.participants?.[0];
     const user = participant?.user;
+    const entrantName = entrant.name ?? "";
 
     const twitter =
       user?.authorizations?.find(
@@ -512,9 +419,9 @@
 
     return {
       id: i + 1,
-      playerName: entrant.name.replace(/^.*\s\|\s/, ""),
-      teamName: entrant.name.includes(" | ")
-        ? entrant.name.replace(/\|.*/, "").trim()
+      playerName: entrantName.replace(/^.*\s\|\s/, ""),
+      teamName: entrantName.includes(" | ")
+        ? entrantName.replace(/\|.*/, "").trim()
         : "",
       score: 0,
       isLosersBracket:
@@ -534,7 +441,7 @@
         id: 1,
         score: 0,
         isLosersBracket: true,
-        teammates: $players[0].teammates?.map((teammate) => ({
+        teammates: ($players[0].teammates ?? []).map((teammate) => ({
           ...teammate,
         })),
       },
@@ -543,18 +450,141 @@
         id: 2,
         score: 0,
         isLosersBracket: true,
-        teammates: $players[1].teammates?.map((teammate) => ({
+        teammates: ($players[1].teammates ?? []).map((teammate) => ({
           ...teammate,
         })),
       },
     ];
   };
 
+  const persistGrandFinalResetContext = async (): Promise<void> => {
+    const db = getDatabase(firebase);
+
+    const reference = ref(
+      db,
+      `/scoreboards/${$scoreboardId}/grandFinalResetContext`,
+    );
+
+    await set(reference, serializeFirebaseData($grandFinalResetContext));
+  };
+
+  const fetchPhaseGroupSets = async (phaseGroupId: string): Promise<any[]> => {
+    const data = await startGGRequest(phaseGroupSetsQuery, {
+      phaseGroupId,
+    });
+
+    const sets = data?.phaseGroup?.sets?.nodes;
+
+    return Array.isArray(sets) ? sets : [];
+  };
+
+  const isValidGrandFinalReset = (
+    setData: any,
+    context: GrandFinalResetContext,
+  ): boolean => {
+    if (
+      !getSetId(setData) ||
+      !isGrandFinalReset(setData) ||
+      isCompletedSet(setData) ||
+      getPhaseGroupId(setData) !== context.phaseGroupId ||
+      getSetId(setData) === context.submittedSetId
+    ) {
+      return false;
+    }
+
+    const expectedEntrantIds = new Set(
+      context.players.map((player) => player.startId.toString()),
+    );
+
+    const knownEntrantIds = (setData?.slots ?? [])
+      .map((slot: any) => slot?.entrant?.id?.toString())
+      .filter(Boolean);
+
+    return knownEntrantIds.every((entrantId: string) =>
+      expectedEntrantIds.has(entrantId),
+    );
+  };
+
+  const findGrandFinalResetSet = async (
+    affectedSets: any[],
+  ): Promise<any | null> => {
+    const context = $grandFinalResetContext;
+
+    if (!context) {
+      return null;
+    }
+
+    const affectedReset = affectedSets.find((setData) =>
+      isValidGrandFinalReset(setData, context),
+    );
+
+    if (affectedReset) {
+      return affectedReset;
+    }
+
+    const phaseSets = await fetchPhaseGroupSets(context.phaseGroupId);
+
+    return (
+      phaseSets.find((setData) => isValidGrandFinalReset(setData, context)) ??
+      null
+    );
+  };
+
+  const updateStreamQueue = async (sets: any[]): Promise<void> => {
+    const streamName = $streamChannel.trim();
+
+    if (!streamName) {
+      throw new Error("No stream channel is configured for this scoreboard.");
+    }
+
+    const streamQueue: QueuedMatch[] = sets.map((setData: any) => {
+      const context = $grandFinalResetContext;
+      const usePreservedPlayers = isForcedReset(setData) && context !== null;
+
+      const leftPlayer = usePreservedPlayers
+        ? getQueuedPlayerFromPlayer(context!.players[0])
+        : getQueuedPlayer(setData?.slots?.[0]);
+
+      const rightPlayer = usePreservedPlayers
+        ? getQueuedPlayerFromPlayer(context!.players[1])
+        : getQueuedPlayer(setData?.slots?.[1]);
+
+      return {
+        id: getSetId(setData),
+        game: setData?.event?.videogame?.name ?? "Unknown Game",
+        players: [leftPlayer, rightPlayer],
+      };
+    });
+
+    const db = getDatabase(firebase);
+    const reference = ref(db, `/streamQueue/${streamName}`);
+
+    await set(reference, streamQueue);
+  };
+
+  const publishStreamQueue = async (sets: any[]): Promise<void> => {
+    lastVisibleStreamSets = sets;
+
+    queueOrderOverride = sets.map(getSetId).filter(Boolean);
+
+    const nextSet = sets[0];
+
+    nextMatchHasTBD.set(
+      Boolean(
+        nextSet && !isForcedReset(nextSet) && !isSetFullyPopulated(nextSet),
+      ),
+    );
+
+    await updateStreamQueue(sets);
+  };
+
   const loadSetOntoScoreboard = async (
     setData: any,
     playerOverride: [Player, Player] | null = null,
   ): Promise<boolean> => {
-    if (!setData?.id) {
+    const setId = getSetId(setData);
+
+    if (!setId || isCompletedSet(setData)) {
       return false;
     }
 
@@ -562,238 +592,325 @@
       return false;
     }
 
-    currentSetId.set(setData.id.toString());
-    currentStartGGSet = setData;
-
-    gameInfo.update((currentGameInfo) => ({
-      ...currentGameInfo,
-      round: getDisplayRound(setData),
-    }));
-
-    if (playerOverride) {
-      players.set([
-        {
-          ...playerOverride[0],
-          id: 1,
-          score: 0,
-          isLosersBracket: true,
-        },
-        {
-          ...playerOverride[1],
-          id: 2,
-          score: 0,
-          isLosersBracket: true,
-        },
-      ]);
-    } else {
-      players.set([makePlayer(setData, 0), makePlayer(setData, 1)]);
+    if ($currentSetId === setId) {
+      currentStartGGSet = setData;
+      return true;
     }
 
-    return updateScoreboard();
+    const previousTransitionState = $isTransitioning;
+
+    isTransitioning.set(true);
+    debouncedUpdate.clear();
+
+    try {
+      const updatedPlayers: Player[] = playerOverride
+        ? playerOverride.map((player, index) => ({
+            ...player,
+            id: index + 1,
+            score: 0,
+            isLosersBracket: true,
+          }))
+        : [makePlayer(setData, 0), makePlayer(setData, 1)];
+
+      const updatedGameInfo: GameInfo = {
+        ...$gameInfo,
+        round: getDisplayRound(setData),
+      };
+
+      const scoreboardUpdated = await writeScoreboard(
+        updatedPlayers,
+        updatedGameInfo,
+      );
+
+      if (!scoreboardUpdated) {
+        return false;
+      }
+
+      players.set(updatedPlayers);
+      gameInfo.set(updatedGameInfo);
+      currentSetId.set(setId);
+      currentStartGGSet = setData;
+
+      return true;
+    } finally {
+      isTransitioning.set(previousTransitionState);
+    }
   };
 
-  const findGrandFinalResetSet = async (
-    affectedSets: any[],
-    phaseGroupId: string | null,
-  ): Promise<any | null> => {
-    const affectedReset = affectedSets.find((setData: any) =>
-      isGrandFinalReset(setData),
-    );
-
-    if (affectedReset) {
-      return affectedReset;
+  const advanceScoreboard = async (): Promise<void> => {
+    if (!$awaitingMatchLoad) {
+      return;
     }
 
-    if (!phaseGroupId) {
-      return null;
+    if ($grandFinalResetContext && !forcedGrandFinalResetSet) {
+      return;
     }
 
-    const phaseSets = await fetchPhaseGroupSets(phaseGroupId, true);
+    const nextSet = lastVisibleStreamSets[0];
 
-    return (
-      phaseSets.find(
-        (setData: any) => isGrandFinalReset(setData) && setData?.state !== 3,
-      ) ??
-      phaseSets.find((setData: any) => isGrandFinalReset(setData)) ??
-      null
+    if (!nextSet) {
+      nextMatchHasTBD.set(false);
+      return;
+    }
+
+    const usePreservedPlayers = isForcedReset(nextSet);
+
+    if (!usePreservedPlayers && !isSetFullyPopulated(nextSet)) {
+      nextMatchHasTBD.set(true);
+      return;
+    }
+
+    const scoreboardUpdated = await loadSetOntoScoreboard(
+      nextSet,
+      usePreservedPlayers ? ($grandFinalResetContext?.players ?? null) : null,
     );
+
+    if (scoreboardUpdated) {
+      awaitingMatchLoad.set(false);
+      nextMatchHasTBD.set(false);
+    }
   };
 
-  const updateStreamQueue = async (sets: any[]): Promise<void> => {
-    const streamName = $streamChannel?.trim();
+  const retrieveStreamQueue = async (): Promise<void> => {
+    if (!$tournamentId) {
+      return;
+    }
 
-    if (!streamName) {
+    if (!$streamChannel.trim()) {
       throw new Error("No stream channel is configured for this scoreboard.");
     }
 
-    const normalizedSets = Array.isArray(sets) ? sets : [];
+    await restoreQueueOrder();
 
-    const streamQueue: QueuedMatch[] = normalizedSets.map((setData: any) => {
-      const isForcedReset =
-        forcedGrandFinalResetSet?.id?.toString() === setData?.id?.toString() &&
-        preservedGrandFinalResetPlayers !== null;
-
-      const leftPlayer = isForcedReset
-        ? getQueuedPlayerFromPlayer(preservedGrandFinalResetPlayers![0])
-        : getQueuedPlayer(setData?.slots?.[0]);
-
-      const rightPlayer = isForcedReset
-        ? getQueuedPlayerFromPlayer(preservedGrandFinalResetPlayers![1])
-        : getQueuedPlayer(setData?.slots?.[1]);
-
-      const match: QueuedMatch = {
-        id: setData?.id?.toString() ?? "",
-        game: setData?.event?.videogame?.name ?? "Unknown Game",
-        players: [leftPlayer, rightPlayer],
-      };
-
-      return match;
+    const data = await startGGRequest(streamQueueQuery, {
+      tournamentId: $tournamentId,
     });
 
-    const db = getDatabase(firebase);
-    const reference = ref(db, `streamQueue/${streamName}`);
+    if (!Array.isArray(data.streamQueue)) {
+      throw new Error("Start.gg returned an invalid stream queue.");
+    }
 
-    await set(reference, streamQueue);
+    const targetStreamName = $streamChannel.trim().toLowerCase();
+
+    const stream = data.streamQueue.find(
+      (queueEntry: any) =>
+        queueEntry?.stream?.streamName?.trim().toLowerCase() ===
+        targetStreamName,
+    );
+
+    const startGGSetList = Array.isArray(stream?.sets) ? stream.sets : [];
+
+    let visibleSets = applyQueueOrderOverride(startGGSetList);
+
+    if ($grandFinalResetContext && !forcedGrandFinalResetSet) {
+      try {
+        forcedGrandFinalResetSet = await findGrandFinalResetSet(visibleSets);
+      } catch (err: any) {
+        errMsg.set(
+          err?.message ??
+            "Waiting for Start.gg to populate Grand Finals Reset.",
+        );
+      }
+    }
+
+    visibleSets = prioritizeGrandFinalReset(visibleSets);
+
+    await publishStreamQueue(visibleSets);
+    await advanceScoreboard();
   };
 
-  async function retrieveStreamQueue(
-    shouldUpdateScoreboard = true,
-  ): Promise<void> {
-    if (isRetrievingStreamQueue || !$tournamentId) {
+  const retrieveTournament = async (): Promise<void> => {
+    const slug = generateSlug();
+
+    if (!slug) {
+      throw new Error("A tournament URL is required.");
+    }
+
+    const data = await startGGRequest(tournamentQuery, { slug });
+
+    const id = data?.tournament?.id?.toString();
+
+    if (!id) {
+      throw new Error("Unable to retrieve tournament from Start.gg.");
+    }
+
+    if ($tournamentId && $tournamentId !== id) {
+      submittedSetIds.clear();
+      queueOrderOverride = [];
+      queueOrderInitialized = false;
+      lastVisibleStreamSets = [];
+      forcedGrandFinalResetSet = null;
+
+      currentSetId.set("");
+      currentStartGGSet = null;
+      grandFinalResetContext.set(null);
+
+      await persistGrandFinalResetContext();
+    }
+
+    if (
+      $grandFinalResetContext &&
+      $grandFinalResetContext.tournamentId !== id
+    ) {
+      grandFinalResetContext.set(null);
+      forcedGrandFinalResetSet = null;
+
+      await persistGrandFinalResetContext();
+    }
+
+    tournamentId.set(id);
+    activeTournamentSlug = slug;
+
+    if ($grandFinalResetContext) {
+      submittedSetIds.add($grandFinalResetContext.submittedSetId);
+    }
+
+    awaitingMatchLoad.set(true);
+
+    await retrieveStreamQueue();
+  };
+
+  const requestStreamQueue = async (): Promise<void> => {
+    await runQueueOperation(async () => {
+      if (!$tournamentId || generateSlug() !== activeTournamentSlug) {
+        await retrieveTournament();
+        return;
+      }
+
+      awaitingMatchLoad.set(true);
+
+      await retrieveStreamQueue();
+    }, true);
+  };
+
+  const rotateStreamQueue = async (): Promise<void> => {
+    await runQueueOperation(async () => {
+      if ($grandFinalResetContext) {
+        throw new Error(
+          "The stream queue cannot be rotated during a Grand Finals reset.",
+        );
+      }
+
+      if (lastVisibleStreamSets.length < 2) {
+        throw new Error("There is no other match available to rotate to.");
+      }
+
+      const currentSet = lastVisibleStreamSets[0];
+      const followingSet = lastVisibleStreamSets[1];
+
+      const shouldMoveFollowingSet =
+        followingSet && dependsOnSet(followingSet, getSetId(currentSet));
+
+      const moveCount = shouldMoveFollowingSet ? 2 : 1;
+
+      if (lastVisibleStreamSets.length <= moveCount) {
+        throw new Error(
+          "There is no independent match available to rotate to.",
+        );
+      }
+
+      const movedSets = lastVisibleStreamSets.slice(0, moveCount);
+
+      const remainingSets = lastVisibleStreamSets.slice(moveCount);
+
+      const reorderedSets = [...remainingSets, ...movedSets];
+
+      debouncedUpdate.clear();
+
+      currentSetId.set("");
+      currentStartGGSet = null;
+      awaitingMatchLoad.set(true);
+
+      await publishStreamQueue(reorderedSets);
+      await advanceScoreboard();
+    }, true);
+  };
+
+  const rotateTeammates = (side: string): void => {
+    const playerIndex = side === "left" ? 0 : side === "right" ? 1 : -1;
+
+    if (playerIndex === -1) {
       return;
     }
 
-    if (!$streamChannel?.trim()) {
-      errMsg.set("No stream channel is configured for this scoreboard.");
+    players.update((currentPlayers) => {
+      const player = currentPlayers[playerIndex];
+
+      if (!player) {
+        return currentPlayers;
+      }
+
+      const teammates = [...(player.teammates ?? [])];
+      const nextPlayer = teammates.shift();
+
+      if (!nextPlayer) {
+        return currentPlayers;
+      }
+
+      const prevPlayer: Teammate = {
+        name: player.playerName,
+        isEliminated: false,
+      };
+
+      teammates.push(prevPlayer);
+
+      return currentPlayers.map((currentPlayer, index) =>
+        index === playerIndex
+          ? {
+              ...currentPlayer,
+              playerName: nextPlayer.name,
+              teammates,
+            }
+          : currentPlayer,
+      );
+    });
+
+    debouncedUpdate.clear();
+    void updateScoreboard();
+  };
+
+  const eliminatePlayer = (side: string): void => {
+    const playerIndex = side === "left" ? 0 : side === "right" ? 1 : -1;
+
+    if (playerIndex === -1) {
       return;
     }
 
-    isRetrievingStreamQueue = true;
-    isLoading.set(true);
-    errMsg.set(null);
+    players.update((currentPlayers) => {
+      const player = currentPlayers[playerIndex];
 
-    try {
-      const res = await axios.post(
-        "https://api.start.gg/gql/alpha",
-        {
-          query: streamQueueQuery,
-          variables: {
-            tournamentId: $tournamentId,
-          },
-        },
-        {
-          headers: header,
-          timeout: 15000,
-        },
+      if (!player) {
+        return currentPlayers;
+      }
+
+      const teammates = [...(player.teammates ?? [])];
+      const nextPlayer = teammates.shift();
+
+      if (!nextPlayer) {
+        return currentPlayers;
+      }
+
+      const prevPlayer: Teammate = {
+        name: player.playerName,
+        isEliminated: true,
+      };
+
+      teammates.push(prevPlayer);
+
+      return currentPlayers.map((currentPlayer, index) =>
+        index === playerIndex
+          ? {
+              ...currentPlayer,
+              playerName: nextPlayer.name,
+              teammates,
+            }
+          : currentPlayer,
       );
+    });
 
-      throwGraphQLErrors(res);
-
-      const queue = Array.isArray(res.data?.data?.streamQueue)
-        ? res.data.data.streamQueue
-        : [];
-
-      const targetStreamName = $streamChannel.trim().toLowerCase();
-
-      const stream = queue.find(
-        (queueEntry: any) =>
-          queueEntry?.stream?.streamName?.trim().toLowerCase() ===
-          targetStreamName,
-      );
-
-      const startGGSetList = Array.isArray(stream?.sets) ? stream.sets : [];
-
-      let visibleSets =
-        awaitingNextSetAfterId !== null
-          ? startGGSetList.filter(
-              (setData: any) =>
-                setData?.id?.toString() !== awaitingNextSetAfterId,
-            )
-          : [...startGGSetList];
-
-      visibleSets = applyQueueOrderOverride(visibleSets);
-
-      if (!forcedGrandFinalResetSet && pendingGrandFinalResetPhaseGroupId) {
-        try {
-          const resetSet = await findGrandFinalResetSet(
-            visibleSets,
-            pendingGrandFinalResetPhaseGroupId,
-          );
-
-          if (resetSet) {
-            forcedGrandFinalResetSet = resetSet;
-            pendingGrandFinalResetPhaseGroupId = null;
-          }
-        } catch {}
-      }
-
-      if (forcedGrandFinalResetSet) {
-        const resetId = forcedGrandFinalResetSet.id.toString();
-
-        visibleSets = [
-          forcedGrandFinalResetSet,
-          ...visibleSets.filter(
-            (setData: any) => setData?.id?.toString() !== resetId,
-          ),
-        ];
-      }
-
-      lastVisibleStreamSets = visibleSets;
-
-      queueOrderOverride = visibleSets.length
-        ? visibleSets.map((setData: any) => setData.id.toString())
-        : null;
-
-      await updateStreamQueue(visibleSets);
-
-      if (pendingGrandFinalResetPhaseGroupId && !forcedGrandFinalResetSet) {
-        return;
-      }
-
-      const nextSet = visibleSets[0];
-
-      const isForcedReset =
-        Boolean(nextSet) &&
-        forcedGrandFinalResetSet?.id?.toString() === nextSet?.id?.toString() &&
-        preservedGrandFinalResetPlayers !== null;
-
-      nextMatchHasTBD.set(
-        Boolean(nextSet && !isForcedReset && !isSetFullyPopulated(nextSet)),
-      );
-
-      const shouldLoadMatch =
-        shouldUpdateScoreboard || awaitingNextSetAfterId !== null;
-
-      if (!shouldLoadMatch) {
-        return;
-      }
-
-      if (!nextSet) {
-        return;
-      }
-
-      if (!isForcedReset && !isSetFullyPopulated(nextSet)) {
-        return;
-      }
-
-      const scoreboardUpdated = await loadSetOntoScoreboard(
-        nextSet,
-        isForcedReset ? preservedGrandFinalResetPlayers : null,
-      );
-
-      if (scoreboardUpdated) {
-        awaitingNextSetAfterId = null;
-        nextMatchHasTBD.set(false);
-      }
-    } catch (err: any) {
-      errMsg.set(
-        err?.message ?? "Unable to retrieve the Start.gg stream queue.",
-      );
-    } finally {
-      isRetrievingStreamQueue = false;
-      isLoading.set(false);
-    }
-  }
+    debouncedUpdate.clear();
+    void updateScoreboard();
+  };
 
   const clearScores = (e: Event): void => {
     e.preventDefault();
@@ -805,6 +922,7 @@
       })),
     );
 
+    debouncedUpdate.clear();
     void updateScoreboard();
   };
 
@@ -815,226 +933,278 @@
       return;
     }
 
-    isUserInput.set(true);
-
     players.update((currentPlayers) =>
       currentPlayers.map((player, index) => {
         if (index !== targetIndex) {
           return player;
         }
 
+        const currentScore = normalizeScore(player.score);
+
         return {
           ...player,
           score:
-            operand === "+" ? player.score + 1 : Math.max(0, player.score - 1),
+            operand === "+" ? currentScore + 1 : Math.max(0, currentScore - 1),
         };
       }),
     );
+
+    scheduleScoreboardUpdate();
   };
 
   const submitResults = async (e: Event): Promise<void> => {
     e.preventDefault();
-    errMsg.set(null);
 
-    if ($players.length < 2) {
-      errMsg.set("No match is currently loaded.");
-      return;
-    }
+    await runQueueOperation(async () => {
+      if ($players.length < 2) {
+        throw new Error("No match is currently loaded.");
+      }
 
-    if (!$currentSetId) {
-      errMsg.set("No Start.gg set is currently loaded.");
-      return;
-    }
+      if (!$currentSetId || !currentStartGGSet) {
+        throw new Error("No Start.gg set is currently loaded.");
+      }
 
-    if ($players[0].score === $players[1].score) {
-      errMsg.set("Match results cannot be submitted with a tied score.");
-      return;
-    }
+      if ($awaitingMatchLoad) {
+        throw new Error("The scoreboard is waiting for the next match.");
+      }
 
-    const submittedSetId = $currentSetId;
+      const leftScore = normalizeScore($players[0].score);
 
-    const winnerIndex = $players[0].score > $players[1].score ? 0 : 1;
+      const rightScore = normalizeScore($players[1].score);
 
-    const loserIndex = winnerIndex === 0 ? 1 : 0;
+      if (leftScore === rightScore) {
+        throw new Error("Match results cannot be submitted with a tied score.");
+      }
 
-    const winnerPlayer = $players[winnerIndex];
-    const loserPlayer = $players[loserIndex];
+      const submittedSetId = $currentSetId;
 
-    const winnerId = winnerPlayer.startId;
-    const loserId = loserPlayer.startId;
+      if (submittedSetIds.has(submittedSetId)) {
+        throw new Error("This match has already been submitted.");
+      }
 
-    const winnerScore = winnerPlayer.score;
-    const loserScore = loserPlayer.score;
+      const winnerIndex = leftScore > rightScore ? 0 : 1;
+      const loserIndex = winnerIndex === 0 ? 1 : 0;
 
-    const needsGrandFinalReset =
-      isGrandFinal(currentStartGGSet) && winnerPlayer.isLosersBracket;
+      const winnerPlayer = $players[winnerIndex];
+      const loserPlayer = $players[loserIndex];
 
-    const submittingGrandFinalReset = isGrandFinalReset(currentStartGGSet);
+      const winnerId = winnerPlayer.startId;
+      const loserId = loserPlayer.startId;
 
-    const grandFinalPlayers = needsGrandFinalReset
-      ? clonePlayersForGrandFinalReset()
-      : null;
+      if (!winnerId || !loserId) {
+        throw new Error("The current match is missing Start.gg entrant IDs.");
+      }
 
-    const phaseGroupId = currentStartGGSet?.phaseGroup?.id?.toString() ?? null;
+      const winnerScore = normalizeScore(winnerPlayer.score);
 
-    const gameData: any[] = [];
+      const loserScore = normalizeScore(loserPlayer.score);
 
-    let gameNum = 1;
+      const needsGrandFinalReset =
+        isGrandFinal(currentStartGGSet) && winnerPlayer.isLosersBracket;
 
-    for (let i = 0; i < loserScore; i++) {
-      gameData.push({
-        winnerId: loserId,
-        gameNum,
-      });
+      const submittingGrandFinalReset = isGrandFinalReset(currentStartGGSet);
 
-      gameNum++;
-    }
+      const phaseGroupId = getPhaseGroupId(currentStartGGSet);
 
-    for (let i = 0; i < winnerScore; i++) {
-      gameData.push({
-        winnerId,
-        gameNum,
-      });
+      if (needsGrandFinalReset && !phaseGroupId) {
+        throw new Error("Unable to identify the Grand Finals phase group.");
+      }
 
-      gameNum++;
-    }
-
-    const setData = {
-      setId: submittedSetId,
-      winnerId,
-      gameData,
-    };
-
-    const query = `
-      mutation ReportSetMutation(
-        $setId: ID!,
-        $winnerId: ID,
-        $gameData: [BracketSetGameDataInput]
-      ) {
-        reportBracketSet(
-          setId: $setId,
-          winnerId: $winnerId,
-          gameData: $gameData
-        ) {
-          id
-          fullRoundText
-          round
-          state
-          phaseGroup {
-            id
+      const resetContext: GrandFinalResetContext | null = needsGrandFinalReset
+        ? {
+            tournamentId: $tournamentId,
+            phaseGroupId,
+            submittedSetId,
+            players: clonePlayersForGrandFinalReset(),
           }
-          slots {
+        : null;
+
+      const gameData: {
+        winnerId: string;
+        gameNum: number;
+      }[] = [];
+
+      let gameNum = 1;
+
+      for (let i = 0; i < loserScore; i++) {
+        gameData.push({
+          winnerId: loserId,
+          gameNum: gameNum++,
+        });
+      }
+
+      for (let i = 0; i < winnerScore; i++) {
+        gameData.push({
+          winnerId,
+          gameNum: gameNum++,
+        });
+      }
+
+      const query = `
+        mutation ReportSetMutation(
+          $setId: ID!,
+          $winnerId: ID,
+          $gameData: [BracketSetGameDataInput]
+        ) {
+          reportBracketSet(
+            setId: $setId,
+            winnerId: $winnerId,
+            gameData: $gameData
+          ) {
             id
-            entrant {
+            fullRoundText
+            round
+            state
+            phaseGroup {
               id
-              team {
+            }
+            slots {
+              id
+              slotIndex
+              prereqId
+              prereqType
+              prereqPlacement
+              entrant {
                 id
+                team {
+                  id
+                  name
+                }
                 name
-              }
-              name
-              initialSeedNum
-              participants {
-                prefix
-                user {
-                  authorizations {
-                    externalUsername
-                    type
+                initialSeedNum
+                participants {
+                  prefix
+                  user {
+                    authorizations {
+                      externalUsername
+                      type
+                    }
+                    genderPronoun
                   }
-                  genderPronoun
                 }
               }
             }
-          }
-          event {
-            id
-            videogame {
-              name
-              displayName
+            event {
               id
+              videogame {
+                name
+                displayName
+                id
+              }
             }
           }
         }
-      }
-    `;
+      `;
 
-    isLoading.set(true);
+      debouncedUpdate.clear();
 
-    try {
-      const res = await axios.post(
-        "https://api.start.gg/gql/alpha",
-        {
-          query,
-          variables: setData,
-        },
-        {
-          headers: header,
-          timeout: 15000,
-        },
+      await updateScoreboard();
+
+      const data = await startGGRequest(query, {
+        setId: submittedSetId,
+        winnerId,
+        gameData,
+      });
+
+      const affectedSets = Array.isArray(data.reportBracketSet)
+        ? data.reportBracketSet
+        : [];
+
+      const reportedSet = affectedSets.find(
+        (setData: any) =>
+          getSetId(setData) === submittedSetId && Number(setData?.state) === 3,
       );
 
-      throwGraphQLErrors(res);
+      if (!reportedSet) {
+        throw new Error(
+          "Start.gg did not confirm completion of the submitted set.",
+        );
+      }
 
-      const affectedSets = Array.isArray(res.data?.data?.reportBracketSet)
-        ? res.data.data.reportBracketSet
-        : [];
+      submittedSetIds.add(submittedSetId);
+
+      affectedSets.forEach((setData: any) => {
+        if (Number(setData?.state) === 3) {
+          const id = getSetId(setData);
+
+          if (id) {
+            submittedSetIds.add(id);
+          }
+        }
+      });
+
+      currentSetId.set("");
+      currentStartGGSet = null;
+      awaitingMatchLoad.set(true);
+      nextMatchHasTBD.set(false);
+
+      queueOrderOverride = queueOrderOverride.filter(
+        (setId) => !submittedSetIds.has(setId),
+      );
+
+      let remainingSets = lastVisibleStreamSets.filter(
+        (setData) => !isCompletedSet(setData),
+      );
+
+      const affectedSetsById = new Map<string, any>(
+        affectedSets.map((setData: any) => [getSetId(setData), setData]),
+      );
+
+      remainingSets = remainingSets.map(
+        (setData) => affectedSetsById.get(getSetId(setData)) ?? setData,
+      );
 
       if (submittingGrandFinalReset) {
         forcedGrandFinalResetSet = null;
-        preservedGrandFinalResetPlayers = null;
-        pendingGrandFinalResetPhaseGroupId = null;
-      }
-
-      if (needsGrandFinalReset && grandFinalPlayers) {
-        preservedGrandFinalResetPlayers = grandFinalPlayers;
-        pendingGrandFinalResetPhaseGroupId = phaseGroupId;
-
-        let resetSet: any | null = null;
+        grandFinalResetContext.set(null);
 
         try {
-          resetSet = await findGrandFinalResetSet(affectedSets, phaseGroupId);
-        } catch {
-          resetSet = null;
+          await persistGrandFinalResetContext();
+        } catch (err: any) {
+          errMsg.set(
+            err?.message ??
+              "Unable to clear persisted Grand Finals reset state.",
+          );
+        }
+      }
+
+      if (resetContext) {
+        grandFinalResetContext.set(resetContext);
+
+        try {
+          await persistGrandFinalResetContext();
+        } catch (err: any) {
+          errMsg.set(
+            err?.message ?? "Unable to persist Grand Finals reset state.",
+          );
         }
 
-        if (resetSet) {
-          forcedGrandFinalResetSet = resetSet;
-          pendingGrandFinalResetPhaseGroupId = null;
-          awaitingNextSetAfterId = null;
-          nextMatchHasTBD.set(false);
+        try {
+          forcedGrandFinalResetSet = await findGrandFinalResetSet(affectedSets);
+        } catch (err: any) {
+          forcedGrandFinalResetSet = null;
 
-          const resetQueue = [
-            resetSet,
-            ...lastVisibleStreamSets.filter(
-              (setData: any) =>
-                setData?.id?.toString() !== submittedSetId &&
-                setData?.id?.toString() !== resetSet?.id?.toString(),
-            ),
-          ];
+          errMsg.set(
+            err?.message ?? "Waiting for Grand Finals Reset to populate.",
+          );
+        }
 
-          lastVisibleStreamSets = resetQueue;
+        remainingSets = prioritizeGrandFinalReset(remainingSets);
 
-          await updateStreamQueue(resetQueue);
+        await publishStreamQueue(remainingSets);
 
-          await loadSetOntoScoreboard(resetSet, grandFinalPlayers);
-
+        if (forcedGrandFinalResetSet) {
+          await advanceScoreboard();
           return;
         }
+
+        await retrieveStreamQueue();
+        return;
       }
 
-      awaitingNextSetAfterId = submittedSetId;
-      currentSetId.set("");
-      currentStartGGSet = null;
-
-      if ($tournamentId) {
-        await retrieveStreamQueue(false);
-      } else {
-        await retrieveTournament();
-      }
-    } catch (err: any) {
-      errMsg.set(err?.message ?? "Unable to submit match results.");
-    } finally {
-      isLoading.set(false);
-    }
+      await publishStreamQueue(remainingSets);
+      await retrieveStreamQueue();
+    }, true);
   };
 
   const swapSides = (e: Event): void => {
@@ -1045,17 +1215,16 @@
         return currentPlayers;
       }
 
-      const oldLeft: Player = {
-        ...currentPlayers[0],
-        id: 2,
-      };
-
-      const oldRight: Player = {
-        ...currentPlayers[1],
-        id: 1,
-      };
-
-      return [oldRight, oldLeft];
+      return [
+        {
+          ...currentPlayers[1],
+          id: 1,
+        },
+        {
+          ...currentPlayers[0],
+          id: 2,
+        },
+      ];
     });
 
     if ($isTeams) {
@@ -1066,6 +1235,7 @@
       rightTeammates.set(oldLeftTeammates);
     }
 
+    debouncedUpdate.clear();
     void updateScoreboard();
   };
 
@@ -1077,52 +1247,77 @@
         return currentCommentators;
       }
 
-      const oldLeft: Commentator = {
-        ...currentCommentators[0],
-        id: 2,
-      };
-
-      const oldRight: Commentator = {
-        ...currentCommentators[1],
-        id: 1,
-      };
-
-      return [oldRight, oldLeft];
+      return [
+        {
+          ...currentCommentators[1],
+          id: 1,
+        },
+        {
+          ...currentCommentators[0],
+          id: 2,
+        },
+      ];
     });
 
+    debouncedUpdate.clear();
     void updateScoreboard();
   };
 
-  const getScoreboard = (): void => {
-    tournamentId.set("");
-    currentSetId.set("");
-    nextMatchHasTBD.set(false);
-    awaitingNextSetAfterId = null;
-    currentStartGGSet = null;
-    forcedGrandFinalResetSet = null;
-    preservedGrandFinalResetPlayers = null;
-    pendingGrandFinalResetPhaseGroupId = null;
-    lastVisibleStreamSets = [];
+  const getScoreboard = async (e: Event): Promise<void> => {
+    const selectedScoreboardId = (e.currentTarget as HTMLSelectElement).value;
 
-    const database = getDatabase(firebase);
-    const reference = ref(database, `/scoreboards/${$scoreboardId}`);
+    await runQueueOperation(async () => {
+      debouncedUpdate.clear();
 
-    get(reference)
-      .then((res) => {
-        const data = res.val();
+      if ($scoreboardId && $players.length >= 2) {
+        await updateScoreboard();
+      }
 
-        if (data) {
-          players.set(data.players);
-          commentators.set(data.commentators);
-          gameInfo.set(data.gameInfo);
-          tournamentUrl.set(data.startGGUri);
-          streamChannel.set(data.streamUrl);
-          isTeams.set(data.isTeams);
-        }
-      })
-      .catch((err) => {
-        errMsg.set(err.message);
-      });
+      const db = getDatabase(firebase);
+      const reference = ref(db, `/scoreboards/${selectedScoreboardId}`);
+
+      const snapshot = await get(reference);
+      const data = snapshot.val();
+
+      if (!data) {
+        throw new Error("Unable to retrieve the selected scoreboard.");
+      }
+
+      scoreboardId.set(selectedScoreboardId);
+      tournamentId.set("");
+      currentSetId.set("");
+      nextMatchHasTBD.set(false);
+      awaitingMatchLoad.set(false);
+
+      currentStartGGSet = null;
+      forcedGrandFinalResetSet = null;
+      lastVisibleStreamSets = [];
+      queueOrderOverride = [];
+      queueOrderInitialized = false;
+      activeTournamentSlug = "";
+
+      submittedSetIds.clear();
+
+      players.set(data.players ?? []);
+      commentators.set(data.commentators ?? []);
+
+      gameInfo.set(
+        data.gameInfo ?? {
+          title: "sf6",
+          round: "",
+        },
+      );
+
+      tournamentUrl.set(data.startGGUri ?? "");
+      streamChannel.set(data.streamUrl ?? "");
+      isTeams.set(Boolean(data.isTeams));
+
+      grandFinalResetContext.set(data.grandFinalResetContext ?? null);
+
+      if ($grandFinalResetContext) {
+        submittedSetIds.add($grandFinalResetContext.submittedSetId);
+      }
+    }, true);
   };
 
   const openStreamQueue = (e: Event): void => {
@@ -1132,27 +1327,28 @@
   };
 
   onMount(() => {
-    const database = getDatabase(firebase);
-    const reference = ref(database, "/scoreboards");
+    const db = getDatabase(firebase);
+    const reference = ref(db, "/scoreboards");
 
     isLoading.set(true);
 
     get(reference)
-      .then((res) => {
-        const data = res.val();
+      .then((snapshot) => {
+        const data = snapshot.val();
 
-        if (data) {
-          const scoreboardList: ScoreboardsSimple[] = Object.keys(data).map(
-            (key) => ({
-              id: key,
-              scoreboardName: data[key].scoreboardName,
-            }),
-          );
-
-          scoreboards.set(scoreboardList);
-        } else {
+        if (!data) {
           scoreboards.set([]);
+          return;
         }
+
+        const scoreboardList: ScoreboardsSimple[] = Object.keys(data).map(
+          (key) => ({
+            id: key,
+            scoreboardName: data[key].scoreboardName,
+          }),
+        );
+
+        scoreboards.set(scoreboardList);
       })
       .catch((err) => {
         errMsg.set(err.message);
@@ -1162,13 +1358,16 @@
       });
 
     const streamQueueInterval = window.setInterval(() => {
-      if ($tournamentId) {
-        void retrieveStreamQueue(false);
+      if (!$tournamentId || $queueBusy) {
+        return;
       }
+
+      void runQueueOperation(retrieveStreamQueue);
     }, 30000);
 
     return () => {
       window.clearInterval(streamQueueInterval);
+      debouncedUpdate.clear();
     };
   });
 </script>
@@ -1185,10 +1384,11 @@
 
         <select
           name="scoreboards"
-          bind:value={$scoreboardId}
+          value={$scoreboardId}
           on:change={getScoreboard}
+          disabled={$queueBusy}
         >
-          <option value="" disabled selected> Select a scoreboard </option>
+          <option value="" disabled> Select a scoreboard </option>
 
           {#each $scoreboards as scoreboard}
             <option value={scoreboard.id}>
@@ -1204,13 +1404,15 @@
             type="text"
             bind:value={$tournamentUrl}
             placeholder="Tournament URL"
+            disabled={$queueBusy}
           />
 
           <p>Game:</p>
 
           <select
             bind:value={$gameInfo.title}
-            on:input={() => isUserInput.set(true)}
+            on:change={scheduleScoreboardUpdate}
+            disabled={$isTransitioning}
           >
             {#each games as game}
               <option value={game.data}>
@@ -1224,7 +1426,8 @@
           <input
             type="text"
             bind:value={$gameInfo.round}
-            on:input={() => isUserInput.set(true)}
+            on:input={scheduleScoreboardUpdate}
+            disabled={$isTransitioning}
             class="round"
           />
         {/if}
@@ -1234,15 +1437,8 @@
         <div class="menu-controls">
           <button
             type="button"
-            on:click={(e) => {
-              e.preventDefault();
-
-              if (!$tournamentId) {
-                void retrieveTournament();
-              } else {
-                void retrieveStreamQueue();
-              }
-            }}
+            on:click={() => void requestStreamQueue()}
+            disabled={$queueBusy}
           >
             Retrieve Stream Queue
           </button>
@@ -1250,12 +1446,18 @@
           <button
             type="button"
             on:click={submitResults}
-            disabled={!$currentSetId}
+            disabled={$queueBusy || !$currentSetId || $awaitingMatchLoad}
           >
             Submit Match Results
           </button>
 
-          <button type="button" on:click={() => void rotateStreamQueue()}>
+          <button
+            type="button"
+            on:click={() => void rotateStreamQueue()}
+            disabled={$queueBusy ||
+              !$tournamentId ||
+              $grandFinalResetContext !== null}
+          >
             Rotate Stream Queue
           </button>
 
@@ -1266,386 +1468,415 @@
       {/if}
     </div>
 
-    {#if $scoreboardId && $nextMatchHasTBD}
-      <div class="tbd-notice">
+    {#if $scoreboardId && $grandFinalResetContext && $awaitingMatchLoad}
+      <div class="tbd-notice" role="status">
+        Grand Finals has been reset. The scoreboard is waiting for Start.gg to
+        populate the reset match. The reset will automatically take priority
+        over all other queued matches.
+      </div>
+    {:else if $scoreboardId && $nextMatchHasTBD}
+      <div class="tbd-notice" role="status">
         The next match is still waiting on one or more players to be determined.
         The scoreboard is holding the current match and will advance
         automatically once both players are available.
       </div>
+    {:else if $scoreboardId && $awaitingMatchLoad}
+      <div class="tbd-notice" role="status">
+        Waiting for the next stream match. The stream queue will continue
+        updating automatically.
+      </div>
     {/if}
-  {:else if $scoreboards.length === 0}
+
+    {#if $scoreboardId && $grandFinalResetContext && !$awaitingMatchLoad && $currentSetId}
+      <div class="reset-notice" role="status">
+        Grand Finals Reset is active. Queue rotation is disabled until the reset
+        results have been submitted.
+      </div>
+    {/if}
+  {:else if !$isLoading}
     <p class="error">No scoreboards found. Please create a scoreboard first.</p>
   {/if}
 
-  {#if $players.length && $commentators.length && $gameInfo}
+  {#if $errMsg}
+    <div class="error-notice" role="alert">
+      {$errMsg}
+    </div>
+  {/if}
+
+  {#if $players.length >= 2 && $commentators.length >= 2 && $gameInfo}
     <div class="wrapper">
       <form
         on:submit={(e) => {
           e.preventDefault();
+          debouncedUpdate.clear();
           void updateScoreboard();
         }}
       >
-        <h3>Players:</h3>
+        <fieldset disabled={$isTransitioning}>
+          <h3>Players:</h3>
 
-        <div class="players-wrapper">
-          <div class="player-one">
-            <div class="player-one-wrapper">
-              <div class="player-info wrapper">
+          <div class="players-wrapper">
+            <div class="player-one">
+              <div class="player-one-wrapper">
+                <div class="player-info wrapper">
+                  <div class="team">
+                    <p>Team:</p>
+
+                    <input
+                      type="text"
+                      bind:value={$players[0].teamName}
+                      on:input={scheduleScoreboardUpdate}
+                    />
+                  </div>
+
+                  <div class="player-name">
+                    <p>Player Name:</p>
+
+                    <input
+                      type="text"
+                      bind:value={$players[0].playerName}
+                      on:input={scheduleScoreboardUpdate}
+                    />
+                  </div>
+
+                  {#if $isTeams && $players[0].teammates?.length}
+                    <div class="teammates">
+                      <p>Teammates:</p>
+
+                      {#each $players[0].teammates as teammate}
+                        <input
+                          type="text"
+                          bind:value={teammate.name}
+                          on:input={scheduleScoreboardUpdate}
+                        />
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if !$isTeams}
+                    <div class="player-seed">
+                      <p>Seed:</p>
+
+                      <input
+                        type="number"
+                        bind:value={$players[0].seed}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+
+                    <div class="player-pronouns">
+                      <p>Pronouns:</p>
+
+                      <input
+                        type="text"
+                        bind:value={$players[0].pronouns}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+
+                    <div class="player-x-handle">
+                      <p>Twitter/Bsky (Exclude @):</p>
+
+                      <input
+                        type="text"
+                        bind:value={$players[0].xHandle}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+                  {/if}
+
+                  <div class="losers-bracket">
+                    <p>Losers Bracket:</p>
+
+                    <input
+                      type="checkbox"
+                      bind:checked={$players[0].isLosersBracket}
+                      on:change={scheduleScoreboardUpdate}
+                    />
+                  </div>
+                </div>
+
+                <div class="score">
+                  <p>Score:</p>
+
+                  <div class="score-wrapper">
+                    <div>
+                      <input
+                        type="number"
+                        min="0"
+                        bind:value={$players[0].score}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+
+                      {#if $isTeams}
+                        <button
+                          type="button"
+                          on:click={() => rotateTeammates("left")}
+                        >
+                          Rotate
+                        </button>
+
+                        <button
+                          type="button"
+                          on:click={() => eliminatePlayer("left")}
+                        >
+                          Eliminate
+                        </button>
+                      {/if}
+                    </div>
+
+                    <div class="number-buttons">
+                      <button
+                        type="button"
+                        class="plus"
+                        on:click={() => updateScore("left", "+")}
+                      >
+                        +
+                      </button>
+
+                      <button
+                        type="button"
+                        class="minus"
+                        on:click={() => updateScore("left", "-")}
+                      >
+                        -
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="control-buttons">
+              <button type="button" on:click={clearScores}>
+                Clear Scores
+              </button>
+
+              <button type="button" on:click={swapSides}> Swap Sides </button>
+
+              <button type="button" on:click={() => copyScene("scoreboard")}>
+                Copy Scene
+              </button>
+            </div>
+
+            <div class="player-two">
+              <div class="player-two-wrapper">
+                <div class="player-info wrapper">
+                  <div class="team">
+                    <p>Team:</p>
+
+                    <input
+                      type="text"
+                      bind:value={$players[1].teamName}
+                      on:input={scheduleScoreboardUpdate}
+                    />
+                  </div>
+
+                  <div class="player-name">
+                    <p>Player Name:</p>
+
+                    <input
+                      type="text"
+                      bind:value={$players[1].playerName}
+                      on:input={scheduleScoreboardUpdate}
+                    />
+                  </div>
+
+                  {#if $isTeams && $players[1].teammates?.length}
+                    <div class="teammates">
+                      <p>Teammates:</p>
+
+                      {#each $players[1].teammates as teammate}
+                        <input
+                          type="text"
+                          bind:value={teammate.name}
+                          on:input={scheduleScoreboardUpdate}
+                        />
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if !$isTeams}
+                    <div class="player-seed">
+                      <p>Seed:</p>
+
+                      <input
+                        type="number"
+                        bind:value={$players[1].seed}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+
+                    <div class="player-pronouns">
+                      <p>Pronouns:</p>
+
+                      <input
+                        type="text"
+                        bind:value={$players[1].pronouns}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+
+                    <div class="player-x-handle">
+                      <p>Twitter/Bsky (Exclude @):</p>
+
+                      <input
+                        type="text"
+                        bind:value={$players[1].xHandle}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+                    </div>
+                  {/if}
+
+                  <div class="losers-bracket">
+                    <p>Losers Bracket:</p>
+
+                    <input
+                      type="checkbox"
+                      bind:checked={$players[1].isLosersBracket}
+                      on:change={scheduleScoreboardUpdate}
+                    />
+                  </div>
+                </div>
+
+                <div class="score">
+                  <p>Score:</p>
+
+                  <div class="score-wrapper">
+                    <div>
+                      <input
+                        type="number"
+                        min="0"
+                        bind:value={$players[1].score}
+                        on:input={scheduleScoreboardUpdate}
+                      />
+
+                      {#if $isTeams}
+                        <button
+                          type="button"
+                          on:click={() => rotateTeammates("right")}
+                        >
+                          Rotate
+                        </button>
+
+                        <button
+                          type="button"
+                          on:click={() => eliminatePlayer("right")}
+                        >
+                          Eliminate
+                        </button>
+                      {/if}
+                    </div>
+
+                    <div class="number-buttons">
+                      <button
+                        type="button"
+                        class="plus"
+                        on:click={() => updateScore("right", "+")}
+                      >
+                        +
+                      </button>
+
+                      <button
+                        type="button"
+                        class="minus"
+                        on:click={() => updateScore("right", "-")}
+                      >
+                        -
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <h3>Commentators:</h3>
+
+          <div class="commentator-info">
+            <div class="commentator-one">
+              <p>Left Commentator:</p>
+
+              <div class="commentator-one-wrapper">
                 <div class="team">
                   <p>Team:</p>
 
                   <input
                     type="text"
-                    bind:value={$players[0].teamName}
-                    on:input={() => isUserInput.set(true)}
+                    bind:value={$commentators[0].teamName}
+                    on:input={scheduleScoreboardUpdate}
                   />
                 </div>
 
-                <div class="player-name">
-                  <p>Player Name:</p>
+                <div class="commentator-name">
+                  <p>Commentator Name:</p>
 
                   <input
                     type="text"
-                    bind:value={$players[0].playerName}
-                    on:input={() => isUserInput.set(true)}
+                    bind:value={$commentators[0].commentatorName}
+                    on:input={scheduleScoreboardUpdate}
                   />
                 </div>
 
-                {#if $isTeams && $players[0].teammates?.length}
-                  <div class="teammates">
-                    <p>Teammates:</p>
-
-                    {#each $players[0].teammates as teammate}
-                      <input
-                        type="text"
-                        bind:value={teammate.name}
-                        on:input={() => isUserInput.set(true)}
-                      />
-                    {/each}
-                  </div>
-                {/if}
-
-                {#if !$isTeams}
-                  <div class="player-seed">
-                    <p>Seed:</p>
-
-                    <input
-                      type="number"
-                      bind:value={$players[0].seed}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-
-                  <div class="player-pronouns">
-                    <p>Pronouns:</p>
-
-                    <input
-                      type="text"
-                      bind:value={$players[0].pronouns}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-
-                  <div class="player-x-handle">
-                    <p>Twitter/Bsky (Exclude @):</p>
-
-                    <input
-                      type="text"
-                      bind:value={$players[0].xHandle}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-                {/if}
-
-                <div class="losers-bracket">
-                  <p>Losers Bracket:</p>
+                <div class="x-handle">
+                  <p>Twitter/Bsky (Exclude @):</p>
 
                   <input
-                    type="checkbox"
-                    bind:checked={$players[0].isLosersBracket}
-                    on:input={() => isUserInput.set(true)}
+                    type="text"
+                    bind:value={$commentators[0].xHandle}
+                    on:input={scheduleScoreboardUpdate}
                   />
-                </div>
-              </div>
-
-              <div class="score">
-                <p>Score:</p>
-
-                <div class="score-wrapper">
-                  <div>
-                    <input
-                      type="number"
-                      min="0"
-                      bind:value={$players[0].score}
-                      on:input={() => isUserInput.set(true)}
-                    />
-
-                    {#if $isTeams}
-                      <button
-                        type="button"
-                        on:click={() => rotateTeammates("left")}
-                      >
-                        Rotate
-                      </button>
-
-                      <button
-                        type="button"
-                        on:click={() => eliminatePlayer("left")}
-                      >
-                        Eliminate
-                      </button>
-                    {/if}
-                  </div>
-
-                  <div class="number-buttons">
-                    <button
-                      type="button"
-                      class="plus"
-                      on:click={() => updateScore("left", "+")}
-                    >
-                      +
-                    </button>
-
-                    <button
-                      type="button"
-                      class="minus"
-                      on:click={() => updateScore("left", "-")}
-                    >
-                      -
-                    </button>
-                  </div>
                 </div>
               </div>
             </div>
-          </div>
 
-          <div class="control-buttons">
-            <button type="button" on:click={clearScores}> Clear Scores </button>
+            <div class="control-buttons">
+              <button type="button" on:click={swapCommentatorSides}>
+                Swap Sides
+              </button>
 
-            <button type="button" on:click={swapSides}> Swap Sides </button>
+              <button type="button" on:click={() => copyScene("commentators")}>
+                Copy Scene
+              </button>
+            </div>
 
-            <button type="button" on:click={() => copyScene("scoreboard")}>
-              Copy Scene
-            </button>
-          </div>
+            <div class="commentator-two">
+              <p>Right Commentator:</p>
 
-          <div class="player-two">
-            <div class="player-two-wrapper">
-              <div class="player-info wrapper">
+              <div class="commentator-two-wrapper">
                 <div class="team">
                   <p>Team:</p>
 
                   <input
                     type="text"
-                    bind:value={$players[1].teamName}
-                    on:input={() => isUserInput.set(true)}
+                    bind:value={$commentators[1].teamName}
+                    on:input={scheduleScoreboardUpdate}
                   />
                 </div>
 
-                <div class="player-name">
-                  <p>Player Name:</p>
+                <div class="commentator-name">
+                  <p>Commentator Name:</p>
 
                   <input
                     type="text"
-                    bind:value={$players[1].playerName}
-                    on:input={() => isUserInput.set(true)}
+                    bind:value={$commentators[1].commentatorName}
+                    on:input={scheduleScoreboardUpdate}
                   />
                 </div>
 
-                {#if $isTeams && $players[1].teammates?.length}
-                  <div class="teammates">
-                    <p>Teammates:</p>
-
-                    {#each $players[1].teammates as teammate}
-                      <input
-                        type="text"
-                        bind:value={teammate.name}
-                        on:input={() => isUserInput.set(true)}
-                      />
-                    {/each}
-                  </div>
-                {/if}
-
-                {#if !$isTeams}
-                  <div class="player-seed">
-                    <p>Seed:</p>
-
-                    <input
-                      type="number"
-                      bind:value={$players[1].seed}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-
-                  <div class="player-pronouns">
-                    <p>Pronouns:</p>
-
-                    <input
-                      type="text"
-                      bind:value={$players[1].pronouns}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-
-                  <div class="player-x-handle">
-                    <p>Twitter/Bsky (Exclude @):</p>
-
-                    <input
-                      type="text"
-                      bind:value={$players[1].xHandle}
-                      on:input={() => isUserInput.set(true)}
-                    />
-                  </div>
-                {/if}
-
-                <div class="losers-bracket">
-                  <p>Losers Bracket:</p>
+                <div class="x-handle">
+                  <p>Twitter/Bsky (Exclude @):</p>
 
                   <input
-                    type="checkbox"
-                    bind:checked={$players[1].isLosersBracket}
-                    on:input={() => isUserInput.set(true)}
+                    type="text"
+                    bind:value={$commentators[1].xHandle}
+                    on:input={scheduleScoreboardUpdate}
                   />
                 </div>
               </div>
-
-              <div class="score">
-                <p>Score:</p>
-
-                <div class="score-wrapper">
-                  <div>
-                    <input
-                      type="number"
-                      min="0"
-                      bind:value={$players[1].score}
-                      on:input={() => isUserInput.set(true)}
-                    />
-
-                    {#if $isTeams}
-                      <button
-                        type="button"
-                        on:click={() => rotateTeammates("right")}
-                      >
-                        Rotate
-                      </button>
-
-                      <button
-                        type="button"
-                        on:click={() => eliminatePlayer("right")}
-                      >
-                        Eliminate
-                      </button>
-                    {/if}
-                  </div>
-
-                  <div class="number-buttons">
-                    <button
-                      type="button"
-                      class="plus"
-                      on:click={() => updateScore("right", "+")}
-                    >
-                      +
-                    </button>
-
-                    <button
-                      type="button"
-                      class="minus"
-                      on:click={() => updateScore("right", "-")}
-                    >
-                      -
-                    </button>
-                  </div>
-                </div>
-              </div>
             </div>
           </div>
-        </div>
-
-        <h3>Commentators:</h3>
-
-        <div class="commentator-info">
-          <div class="commentator-one">
-            <p>Left Commentator:</p>
-
-            <div class="commentator-one-wrapper">
-              <div class="team">
-                <p>Team:</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[0].teamName}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-
-              <div class="commentator-name">
-                <p>Commentator Name:</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[0].commentatorName}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-
-              <div class="x-handle">
-                <p>Twitter/Bsky (Exclude @):</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[0].xHandle}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div class="control-buttons">
-            <button type="button" on:click={swapCommentatorSides}>
-              Swap Sides
-            </button>
-
-            <button type="button" on:click={() => copyScene("commentators")}>
-              Copy Scene
-            </button>
-          </div>
-
-          <div class="commentator-two">
-            <p>Right Commentator:</p>
-
-            <div class="commentator-two-wrapper">
-              <div class="team">
-                <p>Team:</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[1].teamName}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-
-              <div class="commentator-name">
-                <p>Commentator Name:</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[1].commentatorName}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-
-              <div class="x-handle">
-                <p>Twitter/Bsky (Exclude @):</p>
-
-                <input
-                  type="text"
-                  bind:value={$commentators[1].xHandle}
-                  on:input={() => isUserInput.set(true)}
-                />
-              </div>
-            </div>
-          </div>
-        </div>
+        </fieldset>
       </form>
     </div>
   {/if}
@@ -1662,13 +1893,40 @@
     margin: 0 auto;
   }
 
-  .tbd-notice {
+  fieldset {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+  }
+
+  .tbd-notice,
+  .reset-notice,
+  .error-notice {
     margin: 15px 0 20px;
     padding: 12px 15px;
     border-radius: 5px;
+    font-weight: bold;
+  }
+
+  .tbd-notice {
     background: #ffed97;
     color: #280137;
-    font-weight: bold;
+  }
+
+  .reset-notice {
+    background: #c065ff;
+    color: #280137;
+  }
+
+  .error-notice {
+    background: #eb0405;
+    color: white;
+  }
+
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .player-one,
@@ -1706,7 +1964,7 @@
   .player-two-wrapper {
     display: grid;
     grid-gap: 5px;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 4fr 1fr;
   }
 
   .player-one-wrapper .player-info,
@@ -1726,11 +1984,6 @@
 
   .losers-bracket {
     text-align: center;
-  }
-
-  .player-one-wrapper,
-  .player-two-wrapper {
-    grid-template-columns: 4fr 1fr;
   }
 
   .score-wrapper {
