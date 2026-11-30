@@ -57,12 +57,17 @@
   let queueOrderOverride: string[] = [];
   let queueOrderInitialized = false;
   let activeTournamentSlug = "";
+  let lastLoadedGameId = "";
   let scoreboardWrite: Promise<boolean> = Promise.resolve(true);
 
   const submittedSetIds = new Set<string>();
 
   const getSetId = (setData: any): string => {
     return setData?.id?.toString() ?? "";
+  };
+
+  const getGameId = (setData: any): string => {
+    return setData?.event?.videogame?.id?.toString() ?? "";
   };
 
   const getPhaseGroupId = (setData: any): string => {
@@ -349,7 +354,34 @@
       setsById.delete(setId);
     });
 
-    return [...orderedSets, ...Array.from(setsById.values())];
+    const newSets = Array.from(setsById.values());
+
+    const activeGameId =
+      getGameId(currentStartGGSet) ||
+      lastLoadedGameId ||
+      getGameId(orderedSets[0]) ||
+      getGameId(newSets[0]);
+
+    newSets.forEach((setData) => {
+      const gameId = getGameId(setData);
+
+      if (!activeGameId || gameId !== activeGameId) {
+        orderedSets.push(setData);
+        return;
+      }
+
+      let lastMatchingIndex = -1;
+
+      orderedSets.forEach((queuedSet, index) => {
+        if (getGameId(queuedSet) === activeGameId) {
+          lastMatchingIndex = index;
+        }
+      });
+
+      orderedSets.splice(lastMatchingIndex + 1, 0, setData);
+    });
+
+    return orderedSets;
   };
 
   const prioritizeGrandFinalReset = (sets: any[]): any[] => {
@@ -594,6 +626,8 @@
 
     if ($currentSetId === setId) {
       currentStartGGSet = setData;
+      lastLoadedGameId = getGameId(setData) || lastLoadedGameId;
+
       return true;
     }
 
@@ -630,6 +664,7 @@
       gameInfo.set(updatedGameInfo);
       currentSetId.set(setId);
       currentStartGGSet = setData;
+      lastLoadedGameId = getGameId(setData);
 
       return true;
     } finally {
@@ -739,6 +774,7 @@
       queueOrderOverride = [];
       queueOrderInitialized = false;
       lastVisibleStreamSets = [];
+      lastLoadedGameId = "";
       forcedGrandFinalResetSet = null;
 
       currentSetId.set("");
@@ -1133,6 +1169,8 @@
         }
       });
 
+      lastLoadedGameId = getGameId(currentStartGGSet) || lastLoadedGameId;
+
       currentSetId.set("");
       currentStartGGSet = null;
       awaitingMatchLoad.set(true);
@@ -1295,6 +1333,7 @@
       queueOrderOverride = [];
       queueOrderInitialized = false;
       activeTournamentSlug = "";
+      lastLoadedGameId = "";
 
       submittedSetIds.clear();
 
