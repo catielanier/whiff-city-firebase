@@ -70,6 +70,51 @@
     return setData?.event?.videogame?.id?.toString() ?? "";
   };
 
+  const normalizeGameName = (name: string | null | undefined): string => {
+    return (name ?? "")
+      .normalize("NFKD")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+  };
+
+  const resolveScoreboardGame = (setData: any): string => {
+    const videogame = setData?.event?.videogame;
+
+    const gameNames = [
+      normalizeGameName(videogame?.name),
+      normalizeGameName(videogame?.displayName),
+    ].filter(Boolean);
+
+    const matchedGame = games.find((game) =>
+      gameNames.includes(normalizeGameName(game.name)),
+    );
+
+    if (matchedGame) {
+      return matchedGame.data;
+    }
+
+    const aliases: Record<string, string> = {
+      streetfighter6: "sf6",
+      streetfighteriii3rdstrike: "sf33s",
+      streetfighteriiithirdstrikefightforthefuture: "sf33s",
+      superstreetfighter2turbo: "st",
+      avatarlegends: "avatar",
+      avatarlegendsthefightinggame: "avatar",
+      marveltokonfightingsouls: "tokon",
+      undernightinbirthii: "uni2",
+    };
+
+    for (const name of gameNames) {
+      const gameKey = aliases[name];
+
+      if (gameKey && games.some((game) => game.data === gameKey)) {
+        return gameKey;
+      }
+    }
+
+    return "sf33s";
+  };
+
   const getPhaseGroupId = (setData: any): string => {
     return setData?.phaseGroup?.id?.toString() ?? "";
   };
@@ -624,9 +669,31 @@
       return false;
     }
 
+    const gameTitle = resolveScoreboardGame(setData);
+
     if ($currentSetId === setId) {
       currentStartGGSet = setData;
       lastLoadedGameId = getGameId(setData) || lastLoadedGameId;
+
+      if ($gameInfo.title !== gameTitle) {
+        const updatedGameInfo: GameInfo = {
+          ...$gameInfo,
+          title: gameTitle,
+        };
+
+        debouncedUpdate.clear();
+
+        const scoreboardUpdated = await writeScoreboard(
+          $players,
+          updatedGameInfo,
+        );
+
+        if (!scoreboardUpdated) {
+          return false;
+        }
+
+        gameInfo.set(updatedGameInfo);
+      }
 
       return true;
     }
@@ -648,6 +715,7 @@
 
       const updatedGameInfo: GameInfo = {
         ...$gameInfo,
+        title: gameTitle,
         round: getDisplayRound(setData),
       };
 
