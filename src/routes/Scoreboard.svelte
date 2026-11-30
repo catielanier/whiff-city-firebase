@@ -20,7 +20,7 @@
     wrapperEl: HTMLElement,
     innerEl: HTMLElement,
     maxWidth: number,
-    direction: "left" | "right"
+    direction: "left" | "right",
   ) => {
     requestAnimationFrame(() => {
       if (!wrapperEl || !innerEl) return;
@@ -35,7 +35,7 @@
 
   const resizeAllText = () => {
     const gameWidth: number | undefined = games.find(
-      (x) => x.data === gameInfo.title
+      (x) => x.data === gameInfo.title,
     )?.width;
     if (!gameWidth) return;
     resizeText(leftPlayerEl, leftPlayerInner, gameWidth, "left");
@@ -162,13 +162,13 @@
 {/if}
 
 <style>
-  @import url("https://fonts.googleapis.com/css2?family=Audiowide&display=swap");
+  @import url("https://fonts.googleapis.com/css2?family=Oxanium:wght@200..800&display=swap");
   .scoreboard {
     max-width: 1700px;
     width: 100%;
     height: 500px;
-    font-family: "Audiowide", sans-serif;
-    font-weight: 400;
+    font-family: "Oxanium", sans-serif;
+    font-weight: 900;
     font-style: normal;
     font-size: 30px;
     position: relative;
@@ -184,14 +184,13 @@
     grid-gap: 5px;
   }
   .left-player-details.avatar {
-	  top: 103px;
-	  left: 175px;
+    top: 103px;
+    left: 175px;
   }
   .right-player-details.avatar {
-	  top: 103px;
-	  right: 105px;
+    top: 103px;
+    right: 105px;
   }
-
 
   .left-player-details.sf6 {
     top: 110px;
@@ -355,15 +354,15 @@
   .left-player-details .seed,
   .left-player-details .pronouns,
   .left-player-details .x-handle {
-    background: #235ba8;
+    background: #522aff;
     color: #fff;
   }
 
   .right-player-details .seed,
   .right-player-details .pronouns,
   .right-player-details .x-handle {
-    background: #ffed97;
-    color: #000;
+    background: #ffe500;
+    color: #302d59;
   }
 
   .right-player-details:not(.ggst):not(.nidhogg):not(.ki):not(.llb):not(
@@ -374,19 +373,31 @@
     grid-column: span 2;
   }
 
-  .right-player-details:is(.ggst, .nidhogg, .ki, .llb, .arms, .bbcf, .avatar, .sf6, .tokon, .samsho) .x-handle {
+  .right-player-details:is(
+      .ggst,
+      .nidhogg,
+      .ki,
+      .llb,
+      .arms,
+      .bbcf,
+      .avatar,
+      .sf6,
+      .tokon,
+      .samsho
+    )
+    .x-handle {
     grid-column: span 2;
     padding: 4px 8px;
   }
 
   .left-player-details.tokon {
-		top: 115px;
-		left: 250px;
+    top: 115px;
+    left: 250px;
   }
 
   .right-player-details.tokon {
-		top: 115px;
-		right: 180px;
+    top: 115px;
+    right: 180px;
   }
 
   .left-player-details .seed,
@@ -403,7 +414,7 @@
   }
 
   .scoreboard.tokon {
-		font-size: 22px;
+    font-size: 22px;
   }
 
   .scoreboard.bbcf .tournament-round,
@@ -412,7 +423,7 @@
     height: 38px;
   }
   .scoreboard.tokon .tournament-round {
-		height: 34px;
+    height: 34px;
   }
 
   .scoreboard .tournament-round {
@@ -439,7 +450,7 @@
 
   .right-player-details.samsho,
   .left-player-details.samsho {
-		top: 130px;
+    top: 130px;
   }
 
   .scoreboard.arms .tournament-round {
@@ -560,7 +571,7 @@
     margin-right: -110px;
   }
   .right-player.xxko .player-info .player-inner,
-	.right-player.samsho .player-info .player-inner,
+  .right-player.samsho .player-info .player-inner,
   .right-player.dbfz .player-info .player-inner {
     margin-right: -70px;
   }
@@ -592,7 +603,7 @@
     left: 0;
     width: 100%;
     bottom: 0;
-    background: #eb0405;
+    background: #302d59;
     transform: skewX(30deg);
     z-index: -1;
   }
@@ -604,7 +615,7 @@
     right: 0px;
     width: 100%;
     bottom: 0;
-    background: #eb0405;
+    background: #302d59;
     transform: skewX(-30deg);
     z-index: -1;
   }
@@ -612,7 +623,7 @@
   .left-player .player-info {
     background: none;
     position: relative;
-    color: #000;
+    color: #302d59;
   }
   .left-player .player-info::before {
     position: absolute;
@@ -621,7 +632,7 @@
     bottom: 0;
     width: 100%;
     content: " ";
-    background: #ffed97;
+    background: #ffe500;
     transform: skewX(30deg);
     z-index: -1;
   }
@@ -629,7 +640,7 @@
     margin-right: 150px;
   }
   .left-player.tokon {
-		margin-left: 320px;
+    margin-left: 320px;
   }
   .right-player.cotw .player-info {
     margin-left: 150px;
@@ -647,7 +658,7 @@
   }
 
   .left-player .player-info .team {
-    color: #235ba8;
+    color: #522aff;
   }
   .right-player .player-info {
     position: relative;
@@ -660,19 +671,19 @@
     left: 0;
     bottom: 0;
     width: 100%;
-    background: #235ba8;
+    background: #522aff;
     content: " ";
     transform: skewX(-30deg);
     z-index: -1;
   }
   .right-player .team {
-    color: #ffed97;
+    color: #ffe500;
   }
   .left-player .losers-bracket {
-    color: #6b8e23;
+    color: #215c35;
   }
   .right-player .losers-bracket {
-    color: #ffc400;
+    color: #86efac;
   }
   .tournament-round {
     position: absolute;
@@ -682,7 +693,8 @@
     transform: translateX(-30%);
     width: 225px;
     height: 45px;
-    background: #c065ff;
+    background: #b91a26;
+    color: #fff !important;
     clip-path: polygon(0% 100%, 15% 0%, 85% 0%, 100% 100%);
     overflow: hidden;
   }
@@ -703,25 +715,24 @@
     margin-right: 215px;
   }
   .left-player.avatar {
-		margin-left: 110px;
+    margin-left: 110px;
   }
   .right-player.avatar .score {
-		margin-right: 100px;
-		padding-right: 45px;
-		padding-left: 45px;
+    margin-right: 100px;
+    padding-right: 45px;
+    padding-left: 45px;
   }
   .left-player.avatar .score,
   .left-player.tokon .score {
-		padding-right: 45px;
-		padding-left: 45px;
+    padding-right: 45px;
+    padding-left: 45px;
   }
 
   .right-player.tokon .score {
-		margin-right: 260px;
-		padding-right: 45px;
-		padding-left: 45px;
+    margin-right: 260px;
+    padding-right: 45px;
+    padding-left: 45px;
   }
-
 
   .right-player.gbvs .score {
     margin-right: 200px;
@@ -734,8 +745,8 @@
   }
 
   .team-info {
-    background: #ffed97;
-    color: #000;
+    background: #ffe500;
+    color: #302d59;
     width: 200px;
     font-size: 1.2rem;
     position: absolute;
@@ -748,7 +759,7 @@
   }
 
   .team-info h4 {
-    background-color: #235ba8;
+    background-color: #522aff;
     color: #fff;
   }
   .left-team {
