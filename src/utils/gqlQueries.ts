@@ -23,6 +23,10 @@ export const streamQueueQuery = `
         }
         slots {
           id
+          slotIndex
+          prereqId
+          prereqType
+          prereqPlacement
           entrant {
             id
             team {
@@ -75,6 +79,10 @@ export const phaseGroupSetsQuery = `
           }
           slots {
             id
+            slotIndex
+            prereqId
+            prereqType
+            prereqPlacement
             entrant {
               id
               team {
@@ -108,3 +116,4 @@ export const phaseGroupSetsQuery = `
     }
   }
 `;
+
