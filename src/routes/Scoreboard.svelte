@@ -428,7 +428,7 @@
 
   .scoreboard .tournament-round {
     font-size: 20px;
-    color: #280137;
+    color: #fff;
   }
   .scoreboard .tournament-round p {
     margin-top: 10px;
@@ -693,8 +693,7 @@
     transform: translateX(-30%);
     width: 225px;
     height: 45px;
-    background: #b91a26;
-    color: #fff !important;
+    background: #14966b;
     clip-path: polygon(0% 100%, 15% 0%, 85% 0%, 100% 100%);
     overflow: hidden;
   }
