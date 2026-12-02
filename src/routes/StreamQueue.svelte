@@ -29,9 +29,7 @@
       }
 
       queue = (
-        Array.isArray(value)
-          ? value
-          : Object.values(value)
+        Array.isArray(value) ? value : Object.values(value)
       ) as QueuedMatch[];
     });
 
@@ -88,12 +86,20 @@
 </div>
 
 <style>
-  @import url("https://fonts.googleapis.com/css2?family=Audiowide&display=swap");
-
+  @import url("https://fonts.googleapis.com/css2?family=Oxanium:wght@200..800&display=swap");
   .stream-queue {
     text-align: left;
-    font-family: Audiowide;
-    background: url("../assets/queue-wallpaper.gif") no-repeat;
+    font-family: "Oxanium", sans-serif;
+    font-weight: 900;
+    background:
+      linear-gradient(
+        180deg,
+        rgba(48, 45, 89, 0.65) 0%,
+        rgba(48, 45, 89, 0.25) 40%,
+        rgba(48, 45, 89, 0.05) 100%
+      ),
+      url("../assets/queue-wallpaper.gif") no-repeat;
+    background-size: cover;
     background-size: cover;
     height: 1097px;
   }
@@ -114,6 +120,8 @@
     display: grid;
     grid-template-columns: 1fr 3fr 3fr 3fr;
     padding: 5px 25px;
+    border: 2px solid rgba(189, 197, 241, 0.4);
+    box-sizing: border-box;
   }
 
   .queue-wrapper .queue-item div {
@@ -125,9 +133,8 @@
   }
 
   .queue-wrapper .queue-header {
-    font-weight: 400;
-    background: white;
-    color: #235ba8;
+    background: #522aff;
+    color: #fff;
     transform: skewX(-30deg);
   }
 
@@ -145,11 +152,12 @@
   }
 
   h3 span {
-    color: #c065ff;
+    color: #ffe500;
   }
 
   .queue-wrapper .queue-item.playing {
-    background: #63c165;
+    background: #0b6648;
+    color: #fff;
   }
 
   .queue-wrapper .queue-item.playing span {
@@ -157,11 +165,11 @@
   }
 
   .queue-wrapper .queue-item.on-deck {
-    background: #ffed97;
+    background: #ffe500;
   }
 
   .queue-wrapper .queue-item.on-deck span {
-    color: #eb0405;
+    color: #302d59;
   }
 
   .queue-wrapper {
@@ -169,12 +177,13 @@
   }
 
   .queue-wrapper .queue-item {
-    background: #c065ff;
-    color: #280137;
+    background: #302d59;
+    color: #fff;
     transform: skewX(30deg);
   }
 
   .queue-wrapper .queue-item span {
-    color: #ffed97;
+    color: #fff;
   }
 </style>
+

@@ -47,60 +47,84 @@
 </div>
 
 <style>
-  @import url("https://fonts.googleapis.com/css2?family=Audiowide&display=swap");
+  @import url("https://fonts.googleapis.com/css2?family=Oxanium:wght@200..800&display=swap");
   .commentators {
     width: 100%;
   }
   .wrapper {
-    font-family: "Audiowide", sans-serif;
-    font-weight: 400;
+    font-family: "Oxanium", sans-serif;
+    font-weight: 700;
     font-style: normal;
     display: grid;
     grid-template-columns: 1fr 1fr;
   }
+
   .wrapper .left-commentator .commentator-name {
-    background: #ffed97;
+    background: #ffe500;
     transform: skewX(30deg);
+    color: #302d59;
     font-size: 30px;
+    border-width: 2px 2px 0 2px;
+    border-style: solid solid none solid;
+    border-color: rgba(189, 197, 241, 0.4) rgba(189, 197, 241, 0.4) transparent
+      rgba(189, 197, 241, 0.4);
+    box-sizing: border-box;
   }
   .wrapper .left-commentator .commentator-socials {
-    background: #eb0405;
+    background: #302d59;
     transform: skewX(30deg);
     color: white;
     font-size: 25px;
+    font-weight: 600;
     margin-left: 25px;
     margin-right: -25px;
+    border-width: 0 2px 2px 2px;
+    border-style: none solid solid solid;
+    border-color: transparent rgba(189, 197, 241, 0.4) rgba(189, 197, 241, 0.4)
+      rgba(189, 197, 241, 0.4);
+    box-sizing: border-box;
   }
   .wrapper .left-commentator .commentator-info {
     display: block;
     transform: skewX(-30deg);
   }
   .wrapper .left-commentator .commentator-info .team-name {
-    color: #235ba8;
+    color: #522aff;
   }
   .wrapper .left-commentator .commentator-socials .commentator-info {
     transform: skewX(-30deg) translateX(-25px);
   }
   .wrapper .right-commentator .commentator-name {
-    background: #235ba8;
+    background: #522aff;
     transform: skewX(-30deg);
     color: white;
     font-size: 30px;
+    border-width: 2px 2px 0 2px;
+    border-style: solid solid none solid;
+    border-color: rgba(189, 197, 241, 0.4) rgba(189, 197, 241, 0.4) transparent
+      rgba(189, 197, 241, 0.4);
+    box-sizing: border-box;
   }
   .wrapper .right-commentator .commentator-name .team-name {
-    color: #ffed97;
+    color: #ffe500;
   }
   .wrapper .right-commentator .commentator-info {
     display: block;
     transform: skewX(30deg);
   }
   .wrapper .right-commentator .commentator-socials {
-    background: #eb0405;
+    background: #302d59;
     transform: skewX(-30deg);
     color: white;
+    font-weight: 600;
     font-size: 25px;
     margin-left: -25px;
     margin-right: 25px;
+    border-width: 0 2px 2px 2px;
+    border-style: none solid solid solid;
+    border-color: transparent rgba(189, 197, 241, 0.4) rgba(189, 197, 241, 0.4)
+      rgba(189, 197, 241, 0.4);
+    box-sizing: border-box;
   }
   .wrapper .left-commentator {
     margin-right: 72px;
@@ -109,4 +133,3 @@
     transform: skewX(30deg) translateX(25px);
   }
 </style>
-
